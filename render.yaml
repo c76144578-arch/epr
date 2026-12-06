@@ -8,9 +8,7 @@ services:
     envVars:
       - key: SITE_DIR
         value: site
-      - key: SAFIPAY_CLIENT_ID
+      - key: CASHINPAY_API_KEY
         sync: false
-      - key: SAFIPAY_CLIENT_SECRET
-        sync: false
-      - key: SAFIPAY_WEBHOOK_SECRET
+      - key: CASHINPAY_WEBHOOK_SECRET
         sync: false

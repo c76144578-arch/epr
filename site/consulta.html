@@ -872,11 +872,13 @@ function mostrarRecibo(item){
     if(!validar()) return;
     const itens = (window._itensSel||[]).map(idx=>({idx}));
     const email = document.getElementById('cbSemRecibo').checked ? '' : document.getElementById('emailRecibo').value.trim();
-    window._pixPayload = {placa: PLACA_ATUAL, itens, email};
+    const docEl = document.getElementById('docRecibo');
+    const documento = docEl ? docEl.value.replace(/\D/g,'') : String((window._ultimoItem && window._ultimoItem.documento) || '').replace(/\D/g,'');
+    window._pixPayload = {placa: PLACA_ATUAL, itens, email, documento};
     view.innerHTML = '<div class="receipt-processing"><h2>Gerando seu PIX...</h2><div class="spinner"></div></div>';
     fetch('api/pagamento/criar',{
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({placa: PLACA_ATUAL, itens, email})
+      body: JSON.stringify({placa: PLACA_ATUAL, itens, email, documento})
     }).then(r=>r.json()).then(res=>{
       if(!res.ok){ view.innerHTML = erroHtml(res.message||'Não foi possível gerar o PIX.'); return; }
       track('gerou_pix', PLACA_ATUAL);
