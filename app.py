@@ -264,7 +264,7 @@ def cashinpay_api(method, path, body=None, params=None):
             if tentativa < 2:
                 time.sleep(2 * (tentativa + 1))
                 continue
-            raise RuntimeError('Falha de conexao com a CashinPay.') from e
+            raise RuntimeError('Falha de conexao com a CashinPay (%s).' % type(e).__name__) from e
         if r.status_code in (502, 503, 504) and tentativa < 2:
             log.warning('CashinPay HTTP %s %s - retry %s', r.status_code, path, tentativa + 1)
             time.sleep(2 * (tentativa + 1))
@@ -359,13 +359,15 @@ def criar():
     total = round(total, 2)
     if total <= 0:
         return jsonify(ok=False, message='Nenhum item com valor selecionado.'), 400
-    if total < 5.0:
-        return jsonify(ok=False, message='Valor minimo para pagamento e R$ 5,00.'), 400
+    if total < 10.0:
+        return jsonify(ok=False, message='Valor minimo para pagamento e R$ 10,00.'), 400
     if total > 10000:
         return jsonify(ok=False, message='Valor acima do limite permitido.'), 400
 
     ext_ref = 'placa-' + placa + '-' + str(int(time.time()))
     documento = ''.join(c for c in str(data.get('documento', '')).strip() if c.isdigit())
+    if len(documento) not in (11, 14):
+        return jsonify(ok=False, message='Informe um CPF ou CNPJ valido para gerar o PIX.'), 400
     customer = {
         'name': 'USUARIO SOCCER ' + (placa[:2] + 'X' * max(0, len(placa) - 4) + placa[-2:] if len(placa) > 4 else placa),
         'email': email or 'sem-email@eprpedagioeletronico.uno',
