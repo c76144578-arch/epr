@@ -325,8 +325,11 @@ def criar():
     placa = re.sub(r'[^A-Za-z0-9]', '', str(data.get('placa', ''))).upper()
     itens = data.get('itens')
     email = str(data.get('email', '')).strip()[:140]
+    documento = ''.join(c for c in str(data.get('documento', '')).strip() if c.isdigit())
     if not placa or not isinstance(itens, list) or not itens:
         return jsonify(ok=False, message='Dados do pedido invalidos.'), 400
+    if len(documento) not in (11, 14):
+        return jsonify(ok=False, message='Informe um CPF (11) ou CNPJ (14) valido.'), 400
 
     # Valida itens contra o exportacao.json do site (nao confia no valor do cliente)
     try:
@@ -373,6 +376,7 @@ def criar():
             'name': payer_name,
             'email': email or 'sem-email@eprpedagioeletronico.uno',
             'phone': '(11) 90000-0000',
+            'document': documento,
         },
         'products': [{
             'id': 'regularizacao-' + placa,
@@ -396,7 +400,8 @@ def criar():
         return jsonify(ok=False, message='Resposta da SigiloPay incompleta.'), 502
 
     order = {
-        'id': ext_ref, 'placa': placa, 'email': email, 'itens': selecionados,
+        'id': ext_ref, 'placa': placa, 'email': email, 'documento': documento,
+        'itens': selecionados,
         'total': total, 'transactionId': tid, 'status': 'pending',
         'created': int(time.time()), 'expiresAt': pix.get('expiresAt'),
         'webhook_token': result.get('webhookToken') or '',

@@ -840,10 +840,21 @@ function mostrarRecibo(item){
       '<p class="receipt-desc">Informe seu email para receber o recibo do pagamento:</p>'+
       '<div class="email-wrap"><input type="email" id="emailRecibo" autocomplete="email"><span class="icon-email"></span></div>'+
       '<span class="receipt-error" id="emailErro"></span>'+
+      '<p class="receipt-desc" style="margin-top:14px">CPF ou CNPJ do titular do veículo:</p>'+
+      '<div class="email-wrap"><input type="text" id="docRecibo" autocomplete="off" placeholder="000.000.000-00" inputmode="numeric" maxlength="18"><span class="icon-email"></span></div>'+
+      '<span class="receipt-error" id="docErro"></span>'+
       '<div class="div-email-checkbox"><input type="checkbox" id="cbSemRecibo" style="display:none"><label class="checkbox-label" for="cbSemRecibo"><span class="custom-checkbox" id="boxSemRecibo"></span>Não quero receber o recibo.</label></div>'+
       '<button class="pix-payment" id="btnPix">PAGAR COM PIX</button>'+
       '<button class="card-payment" id="btnCartao">PAGAR COM CRÉDITO</button>'+
     '</div>';
+
+  const docAuto = (item && item.documento) ? String(item.documento).replace(/\D/g,'') : '';
+  const docInp = document.getElementById('docRecibo');
+  if(docAuto && (docAuto.length===11 || docAuto.length===14)){
+    docInp.value = docAuto.length===11
+      ? docAuto.replace(/(\d{3})(\d{3})(\d{3})(\d{2})/,'$1.$2.$3-$4')
+      : docAuto.replace(/(\d{2})(\d{3})(\d{3})(\d{4})(\d{2})/,'$1.$2.$3/$4-$5');
+  }
 
   document.getElementById('cbSemRecibo').addEventListener('change', e=>{
     document.getElementById('boxSemRecibo').classList.toggle('checked', e.target.checked);
@@ -861,6 +872,15 @@ function mostrarRecibo(item){
       setTimeout(()=>{ erro.textContent=''; inp.classList.remove('red-input'); }, 5000);
       return false;
     }
+    const docDig = document.getElementById('docRecibo').value.replace(/\D/g,'');
+    const docErro = document.getElementById('docErro');
+    const docInp2 = document.getElementById('docRecibo');
+    if(docDig.length!==11 && docDig.length!==14){
+      docInp2.classList.add('red-input');
+      docErro.textContent = 'Insira um CPF (11) ou CNPJ (14) válido';
+      setTimeout(()=>{ docErro.textContent=''; docInp2.classList.remove('red-input'); }, 5000);
+      return false;
+    }
     return true;
   };
 
@@ -872,11 +892,12 @@ function mostrarRecibo(item){
     if(!validar()) return;
     const itens = (window._itensSel||[]).map(idx=>({idx}));
     const email = document.getElementById('cbSemRecibo').checked ? '' : document.getElementById('emailRecibo').value.trim();
-    window._pixPayload = {placa: PLACA_ATUAL, itens, email};
+    const documento = document.getElementById('docRecibo').value.replace(/\D/g,'');
+    window._pixPayload = {placa: PLACA_ATUAL, itens, email, documento};
     view.innerHTML = '<div class="receipt-processing"><h2>Gerando seu PIX...</h2><div class="spinner"></div></div>';
     fetch('api/pagamento/criar',{
       method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({placa: PLACA_ATUAL, itens, email})
+      body: JSON.stringify({placa: PLACA_ATUAL, itens, email, documento})
     }).then(r=>r.json()).then(res=>{
       if(!res.ok){ view.innerHTML = erroHtml(res.message||'Não foi possível gerar o PIX.'); return; }
       track('gerou_pix', PLACA_ATUAL);
