@@ -8,8 +8,9 @@ services:
     envVars:
       - key: SITE_DIR
         value: site
-      - key: SIGILOPAY_PUBLIC_KEY
+      - key: SAFIPAY_CLIENT_ID
         sync: false
-      - key: SIGILOPAY_SECRET_KEY
+      - key: SAFIPAY_CLIENT_SECRET
         sync: false
-
+      - key: SAFIPAY_WEBHOOK_SECRET
+        sync: false

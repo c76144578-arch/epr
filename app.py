@@ -1,12 +1,12 @@
-"""Backend do site de consulta de placas - pagamentos SigiloPay (PIX).
+"""Backend do site de consulta de placas - pagamentos SafiPay (PIX).
 
 Serve o site estatico e expoe a API de pagamento:
-  POST /api/pagamento/criar        -> cria cobranca PIX na SigiloPay
-  GET  /api/pagamento/status       -> consulta status da transacao
-  POST /api/webhooks/sigilopay     -> recebe notificacoes da SigiloPay
+  POST /api/pagamento/criar   -> cria cobranca PIX na SafiPay
+  GET  /api/pagamento/status  -> consulta status da transacao
+  POST /api/webhooks/safipay  -> recebe notificacoes da SafiPay
 
 Variaveis de ambiente:
-  SIGILOPAY_PUBLIC_KEY, SIGILOPAY_SECRET_KEY
+  SAFIPAY_CLIENT_ID, SAFIPAY_CLIENT_SECRET, SAFIPAY_WEBHOOK_SECRET
   SITE_DIR (pasta do site estatico), PORT
 """
 import os, json, time, hmac, hashlib, logging, io, base64, re
@@ -23,7 +23,7 @@ def _site_dir():
             return cand
     return os.path.join(BASE_DIR, 'site')
 SITE_DIR = _site_dir()
-SIGILOPAY_BASE = 'https://app.sigilopay.com.br/api/v1'
+SAFIPAY_BASE = 'https://www.safipaybr.com/api/gateway'
 DATA_DIR = os.path.join(BASE_DIR, 'data')
 os.makedirs(DATA_DIR, exist_ok=True)
 ORDERS_FILE = os.path.join(DATA_DIR, 'pedidos.json')
@@ -245,29 +245,31 @@ def evento():
     return {'ok': True}
 
 
-def sigilo_headers():
-    pub = os.environ.get('SIGILOPAY_PUBLIC_KEY', '').strip()
-    sec = os.environ.get('SIGILOPAY_SECRET_KEY', '').strip()
-    if not pub or not sec:
-        raise RuntimeError('SigiloPay nao configurada no servidor.')
-    return {'Accept': 'application/json', 'Content-Type': 'application/json',
-            'x-public-key': pub, 'x-secret-key': sec}
+def safipay_headers(idempotency_key=None):
+    cid = os.environ.get('SAFIPAY_CLIENT_ID', '').strip()
+    cs = os.environ.get('SAFIPAY_CLIENT_SECRET', '').strip()
+    if not cid or not cs:
+        raise RuntimeError('SafiPay nao configurada no servidor.')
+    h = {'Accept': 'application/json', 'Content-Type': 'application/json', 'ci': cid, 'cs': cs}
+    if idempotency_key:
+        h['Idempotency-Key'] = idempotency_key
+    return h
 
 
-def sigilo_api(method, path, body=None, params=None):
+def safipay_api(method, path, body=None, idem=None):
     last = None
     for tentativa in range(3):
         try:
-            r = requests.request(method, SIGILOPAY_BASE + path, headers=sigilo_headers(),
-                                 json=body, params=params, timeout=25, allow_redirects=False)
+            r = requests.request(method, SAFIPAY_BASE + path, headers=safipay_headers(idem),
+                                 json=body, timeout=25, allow_redirects=False)
         except requests.RequestException as e:
             last = e
             if tentativa < 2:
                 time.sleep(2 * (tentativa + 1))
                 continue
-            raise RuntimeError('Falha de conexao com a SigiloPay.') from e
+            raise RuntimeError('Falha de conexao com a SafiPay.') from e
         if r.status_code in (502, 503, 504) and tentativa < 2:
-            log.warning('SigiloPay HTTP %s %s - retry %s', r.status_code, path, tentativa + 1)
+            log.warning('SafiPay HTTP %s %s - retry %s', r.status_code, path.split('?')[0], tentativa + 1)
             time.sleep(2 * (tentativa + 1))
             continue
         try:
@@ -275,13 +277,14 @@ def sigilo_api(method, path, body=None, params=None):
         except ValueError:
             payload = {}
         if r.status_code >= 400:
-            msg = payload.get('message') if isinstance(payload, dict) else None
-            log.warning('SigiloPay HTTP %s %s msg=%s', r.status_code, path, msg)
-            raise RuntimeError(f'SigiloPay recusou a operacao (HTTP {r.status_code}).')
-        if not isinstance(payload, dict):
-            raise RuntimeError('Resposta invalida da SigiloPay.')
-        return payload
-    raise RuntimeError('SigiloPay indisponivel no momento.') from last
+            code = payload.get('code') if isinstance(payload, dict) else None
+            log.warning('SafiPay HTTP %s %s code=%s', r.status_code, path.split('?')[0], code)
+            raise RuntimeError(f'SafiPay recusou a operacao (HTTP {r.status_code}).')
+        data = payload.get('data') if isinstance(payload, dict) else None
+        if payload.get('success') is not True or not isinstance(data, dict):
+            raise RuntimeError('Resposta invalida da SafiPay.')
+        return data
+    raise RuntimeError('SafiPay indisponivel no momento.') from last
 
 
 def load_orders():
@@ -325,11 +328,8 @@ def criar():
     placa = re.sub(r'[^A-Za-z0-9]', '', str(data.get('placa', ''))).upper()
     itens = data.get('itens')
     email = str(data.get('email', '')).strip()[:140]
-    documento = ''.join(c for c in str(data.get('documento', '')).strip() if c.isdigit())
     if not placa or not isinstance(itens, list) or not itens:
         return jsonify(ok=False, message='Dados do pedido invalidos.'), 400
-    if len(documento) not in (11, 14):
-        return jsonify(ok=False, message='Informe um CPF (11) ou CNPJ (14) valido.'), 400
 
     # Valida itens contra o exportacao.json do site (nao confia no valor do cliente)
     try:
@@ -367,51 +367,34 @@ def criar():
         return jsonify(ok=False, message='Valor acima do limite permitido.'), 400
 
     ext_ref = 'placa-' + placa + '-' + str(int(time.time()))
-    payer_name = 'USUARIO SOCCER ' + (placa[:2] + 'X' * max(0, len(placa) - 4) + placa[-2:] if len(placa) > 4 else placa)
-    callback = request.host_url.rstrip('/') + '/api/webhooks/sigilopay'
+    idem = re.sub(r'[^A-Za-z0-9:_-]', '', ext_ref)[:128]
     payload = {
-        'identifier': ext_ref,
         'amount': total,
-        'client': {
-            'name': payer_name,
-            'email': email or 'sem-email@eprpedagioeletronico.uno',
-            'phone': '(11) 90000-0000',
-            'document': documento,
-        },
-        'products': [{
-            'id': 'regularizacao-' + placa,
-            'name': 'Regularizacao de pedagio eletronico - placa ' + placa,
-            'quantity': 1,
-            'price': total,
-        }],
-        'callbackUrl': callback,
-        'metadata': {'placa': placa},
+        'payerName': 'USUARIO SOCCER ' + (placa[:2] + 'X' * max(0, len(placa) - 4) + placa[-2:] if len(placa) > 4 else placa),
+        'externalReference': ext_ref,
     }
     try:
-        result = sigilo_api('POST', '/gateway/pix/receive', payload)
+        result = safipay_api('POST', '/pix-create', payload, idem=idem)
     except Exception as e:
-        log.exception('pix receive falhou')
+        log.exception('pix-create falhou')
         return jsonify(ok=False, message=str(e)), 502
 
     tid = result.get('transactionId')
-    pix = result.get('pix') or {}
-    copia = pix.get('code')
-    if not isinstance(tid, str) or not re.fullmatch(r'[A-Za-z0-9_-]{6,64}', tid):
-        return jsonify(ok=False, message='Resposta da SigiloPay incompleta.'), 502
+    copia = result.get('copyPaste')
+    if not isinstance(tid, str) or not re.fullmatch(r'sfp_[A-Za-z0-9_-]{1,124}', tid):
+        return jsonify(ok=False, message='Resposta da SafiPay incompleta.'), 502
 
     order = {
-        'id': ext_ref, 'placa': placa, 'email': email, 'documento': documento,
-        'itens': selecionados,
+        'id': ext_ref, 'placa': placa, 'email': email, 'itens': selecionados,
         'total': total, 'transactionId': tid, 'status': 'pending',
-        'created': int(time.time()), 'expiresAt': pix.get('expiresAt'),
-        'webhook_token': result.get('webhookToken') or '',
+        'created': int(time.time()), 'expiresAt': result.get('expiresAt'),
     }
     orders = load_orders()
     orders[tid] = order
     save_orders(orders)
 
     out = {'ok': True, 'transactionId': tid, 'status': result.get('status', 'pending'),
-           'expiresAt': pix.get('expiresAt'), 'valor': total}
+           'expiresAt': result.get('expiresAt'), 'valor': total}
     if isinstance(copia, str) and copia:
         out['copia_cola'] = copia
         try:
@@ -424,65 +407,61 @@ def criar():
 @app.get('/api/pagamento/status')
 def status():
     tid = request.args.get('transactionId', '')
-    if not re.fullmatch(r'[A-Za-z0-9_-]{6,64}', tid):
+    if not re.fullmatch(r'sfp_[A-Za-z0-9_-]{1,124}', tid):
         return jsonify(ok=False, message='Transacao invalida.'), 400
     try:
-        result = sigilo_api('GET', '/gateway/transactions', params={'id': tid})
+        result = safipay_api('GET', '/pix-status?transactionId=' + tid)
     except Exception as e:
         return jsonify(ok=False, message=str(e)), 502
     st = result.get('status')
-    if st == 'COMPLETED':
-        st = 'paid'
-    elif st == 'EXPIRED':
-        st = 'expired'
-    elif st in ('FAILED', 'REFUNDED', 'CHARGED_BACK'):
-        st = 'failed'
-    else:
-        st = 'pending'
     orders = load_orders()
     if tid in orders:
         orders[tid]['status'] = st
-        orders[tid]['sigilo'] = {k: result.get(k) for k in ('fee', 'payedAt') if k in result}
+        orders[tid]['safipay'] = {k: result.get(k) for k in ('fee', 'netAmount', 'paidAt') if k in result}
         save_orders(orders)
     return jsonify(ok=True, status=st, transactionId=tid)
 
 
-_SIGILO_EVENTOS = {
-    'TRANSACTION_PAID': 'paid',
-    'TRANSACTION_CANCELED': 'expired',
-    'TRANSACTION_REFUNDED': 'refunded',
-    'TRANSACTION_CHARGED_BACK': 'refunded',
-    'TRANSACTION_CREATED': 'pending',
-}
+def valid_webhook(raw, headers):
+    secret = os.environ.get('SAFIPAY_WEBHOOK_SECRET', '')
+    if not secret:
+        return False
+    try:
+        parts = {}
+        for part in headers.get('X-SafiPay-Signature-V2', '').split(','):
+            k, v = part.strip().split('=', 1)
+            parts.setdefault(k, []).append(v)
+        ts = parts['t'][0]
+        if not re.fullmatch(r'\d{1,12}', ts) or abs(time.time() - int(ts)) > 300:
+            return False
+        expected = hmac.new(secret.encode(), ts.encode() + b'.' + raw, hashlib.sha256).hexdigest()
+        return any(hmac.compare_digest(expected, v) for v in parts.get('v1', []) if re.fullmatch(r'[a-f0-9]{64}', v))
+    except (ValueError, KeyError):
+        return False
 
 
-@app.post('/api/webhooks/sigilopay')
+@app.post('/api/webhooks/safipay')
 def webhook():
     raw = request.get_data()
+    if not valid_webhook(raw, request.headers):
+        return jsonify(received=False), 401
     try:
         payload = json.loads(raw)
+        event = payload.get('event')
+        tid = (payload.get('data') or {}).get('transactionId')
     except Exception:
         return jsonify(received=False), 400
-    event = payload.get('event')
-    token = payload.get('token')
-    trans = payload.get('transaction') or {}
-    tid = trans.get('id') or (payload.get('data') or {}).get('transactionId')
     line = json.dumps({'ts': int(time.time()), 'event': event, 'transactionId': tid}, ensure_ascii=False)
     try:
         with open(WEBHOOK_LOG, 'a', encoding='utf-8') as f:
             f.write(line + '\n')
     except Exception:
         pass
-    orders = load_orders()
-    if tid and tid in orders:
-        esperado = orders[tid].get('webhook_token')
-        if esperado and token != esperado:
-            return jsonify(received=False), 401
-        novo = _SIGILO_EVENTOS.get(event)
-        if novo:
-            orders[tid]['webhook_event'] = event
-            orders[tid]['status'] = novo
-            save_orders(orders)
+    if tid and tid in load_orders():
+        orders = load_orders()
+        orders[tid]['webhook_event'] = event
+        orders[tid]['status'] = 'paid' if event == 'pix.paid' else orders[tid].get('status')
+        save_orders(orders)
     return jsonify(received=True), 200
 
 
