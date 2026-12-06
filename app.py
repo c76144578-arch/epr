@@ -479,6 +479,36 @@ def webhook():
     return jsonify(received=True), 200
 
 
+@app.get('/api/debug/net')
+def debug_net():
+    import socket, ssl
+    out = {}
+    try:
+        infos = socket.getaddrinfo('api.cashinpaybr.com', 443)
+        out['dns'] = sorted({i[4][0] for i in infos})
+    except Exception as e:
+        out['dns'] = repr(e)
+    try:
+        s = socket.create_connection(('api.cashinpaybr.com', 443), timeout=10)
+        out['tcp'] = 'ok'
+        s.close()
+    except Exception as e:
+        out['tcp'] = repr(e)
+    try:
+        ctx = ssl.create_default_context()
+        ss = ctx.wrap_socket(socket.create_connection(('api.cashinpaybr.com', 443), timeout=10), server_hostname='api.cashinpaybr.com')
+        out['tls'] = ss.version()
+        ss.close()
+    except Exception as e:
+        out['tls'] = repr(e)
+    try:
+        r = requests.get(CASHINPAY_BASE + '/balance', headers=cashinpay_headers(), timeout=15)
+        out['http'] = r.status_code
+    except Exception as e:
+        out['http'] = repr(e)
+    return jsonify(out)
+
+
 # ---------- site estatico ----------
 
 @app.route('/', defaults={'path': ''})
