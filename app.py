@@ -1,15 +1,14 @@
-"""Backend do site de consulta de placas - pagamentos CashinPay (PIX).
+"""Backend do site de consulta de placas - pagamentos Woovi (PIX).
 
 Serve o site estatico e expoe a API de pagamento:
-  POST /api/pagamento/criar   -> cria cobranca PIX na CashinPay
+  POST /api/pagamento/criar   -> cria cobranca PIX na Woovi
   GET  /api/pagamento/status  -> consulta status da transacao
-  POST /api/webhooks/cashinpay -> recebe notificacoes da CashinPay
+  POST /api/webhooks/woovi    -> recebe notificacoes da Woovi
 
 Variaveis de ambiente:
-  CASHINPAY_API_KEY, CASHINPAY_WEBHOOK_SECRET
-  SITE_DIR (pasta do site estatico), PORT
+  WOOVI_APP_ID, SITE_DIR (pasta do site estatico), PORT
 """
-import os, json, time, hmac, hashlib, logging, io, base64, re
+import os, json, time, uuid, hmac, hashlib, logging, io, base64, re
 from functools import wraps
 
 import requests
@@ -23,7 +22,7 @@ def _site_dir():
             return cand
     return os.path.join(BASE_DIR, 'site')
 SITE_DIR = _site_dir()
-CASHINPAY_BASE = 'https://api.cashinpaybr.com/api/v1'
+WOOVI_BASE = 'https://api.woovi.com/api/v1'
 DATA_DIR = os.path.join(BASE_DIR, 'data')
 os.makedirs(DATA_DIR, exist_ok=True)
 ORDERS_FILE = os.path.join(DATA_DIR, 'pedidos.json')
@@ -245,28 +244,28 @@ def evento():
     return {'ok': True}
 
 
-def cashinpay_headers():
-    key = os.environ.get('CASHINPAY_API_KEY', '').strip()
-    if not key:
-        raise RuntimeError('CashinPay nao configurada no servidor.')
+def woovi_headers():
+    app_id = os.environ.get('WOOVI_APP_ID', '').strip()
+    if not app_id:
+        raise RuntimeError('Woovi nao configurada no servidor.')
     return {'Accept': 'application/json', 'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + key}
+            'Authorization': app_id}
 
 
-def cashinpay_api(method, path, body=None, params=None):
+def woovi_api(method, path, body=None):
     last = None
     for tentativa in range(3):
         try:
-            r = requests.request(method, CASHINPAY_BASE + path, headers=cashinpay_headers(),
-                                 json=body, params=params, timeout=25, allow_redirects=False)
+            r = requests.request(method, WOOVI_BASE + path, headers=woovi_headers(),
+                                 json=body, timeout=25, allow_redirects=False)
         except requests.RequestException as e:
             last = e
             if tentativa < 2:
                 time.sleep(2 * (tentativa + 1))
                 continue
-            raise RuntimeError('Falha de conexao com a CashinPay (%s).' % type(e).__name__) from e
+            raise RuntimeError('Falha de conexao com a Woovi (%s).' % type(e).__name__) from e
         if r.status_code in (502, 503, 504) and tentativa < 2:
-            log.warning('CashinPay HTTP %s %s - retry %s', r.status_code, path, tentativa + 1)
+            log.warning('Woovi HTTP %s %s - retry %s', r.status_code, path, tentativa + 1)
             time.sleep(2 * (tentativa + 1))
             continue
         try:
@@ -275,12 +274,12 @@ def cashinpay_api(method, path, body=None, params=None):
             payload = {}
         if r.status_code >= 400:
             err = (payload.get('error') or {}).get('message') if isinstance(payload, dict) else None
-            log.warning('CashinPay HTTP %s %s msg=%s', r.status_code, path, err)
-            raise RuntimeError(f'CashinPay recusou a operacao (HTTP {r.status_code}).')
-        if not isinstance(payload, dict) or payload.get('success') is False:
-            raise RuntimeError('Resposta invalida da CashinPay.')
-        return payload.get('data') if isinstance(payload.get('data'), dict) else payload
-    raise RuntimeError('CashinPay indisponivel no momento.') from last
+            log.warning('Woovi HTTP %s %s msg=%s', r.status_code, path, err)
+            raise RuntimeError('Woovi recusou a operacao (HTTP %s).' % r.status_code)
+        if not isinstance(payload, dict):
+            raise RuntimeError('Resposta invalida da Woovi.')
+        return payload
+    raise RuntimeError('Woovi indisponivel no momento.') from last
 
 
 def load_orders():
@@ -359,50 +358,49 @@ def criar():
     total = round(total, 2)
     if total <= 0:
         return jsonify(ok=False, message='Nenhum item com valor selecionado.'), 400
-    if total < 10.0:
-        return jsonify(ok=False, message='Valor minimo para pagamento e R$ 10,00.'), 400
+    if total < 1.0:
+        return jsonify(ok=False, message='Valor minimo para pagamento e R$ 1,00.'), 400
     if total > 10000:
         return jsonify(ok=False, message='Valor acima do limite permitido.'), 400
 
-    ext_ref = 'placa-' + placa + '-' + str(int(time.time()))
+    correlation_id = str(uuid.uuid4())
     documento = ''.join(c for c in str(data.get('documento', '')).strip() if c.isdigit())
-    if len(documento) not in (11, 14):
-        return jsonify(ok=False, message='Informe um CPF ou CNPJ valido para gerar o PIX.'), 400
     customer = {
-        'name': 'USUARIO SOCCER ' + (placa[:2] + 'X' * max(0, len(placa) - 4) + placa[-2:] if len(placa) > 4 else placa),
+        'name': 'USUARIO ' + placa,
         'email': email or 'sem-email@eprpedagioeletronico.uno',
-        'phone': '11900000000',
+        'phone': '5511900000000',
     }
     if len(documento) in (11, 14):
-        customer['document'] = documento
+        customer['taxID'] = documento
     payload = {
-        'amount': total,
-        'transaction_id': ext_ref,
+        'correlationID': correlation_id,
+        'value': int(round(total * 100)),
+        'comment': 'Pedagio Eletronico - placa ' + placa,
         'customer': customer,
-        'description': 'Regularizacao de pedagio eletronico - placa ' + placa,
+        'return_existing': True,
     }
     try:
-        result = cashinpay_api('POST', '/transactions', payload)
+        result = woovi_api('POST', '/charge', payload)
     except Exception as e:
-        log.exception('transaction create falhou')
+        log.exception('charge create falhou')
         return jsonify(ok=False, message=str(e)), 502
 
-    tid = result.get('id')
-    pix = result.get('pix') or {}
-    copia = pix.get('copy_paste') or pix.get('qrcode')
-    if not isinstance(tid, str) or not tid:
-        return jsonify(ok=False, message='Resposta da CashinPay incompleta.'), 502
+    charge = result.get('charge') if isinstance(result.get('charge'), dict) else result
+    copia = charge.get('brCode')
+    tid = charge.get('transactionID') or charge.get('identifier') or correlation_id
+    if not isinstance(copia, str) or not copia:
+        return jsonify(ok=False, message='Resposta da Woovi incompleta.'), 502
 
     order = {
-        'id': ext_ref, 'placa': placa, 'email': email, 'documento': documento, 'itens': selecionados,
-        'total': total, 'transactionId': tid, 'status': 'pending',
+        'id': correlation_id, 'placa': placa, 'email': email, 'documento': documento, 'itens': selecionados,
+        'total': total, 'transactionId': tid, 'correlationId': correlation_id, 'status': 'pending',
         'created': int(time.time()),
     }
     orders = load_orders()
-    orders[tid] = order
+    orders[correlation_id] = order
     save_orders(orders)
 
-    out = {'ok': True, 'transactionId': tid, 'status': result.get('status', 'pending'),
+    out = {'ok': True, 'transactionId': correlation_id, 'status': charge.get('status', 'ACTIVE'),
            'valor': total}
     if isinstance(copia, str) and copia:
         out['copia_cola'] = copia
@@ -418,95 +416,67 @@ def status():
     tid = request.args.get('transactionId', '')
     if not tid or len(tid) > 128:
         return jsonify(ok=False, message='Transacao invalida.'), 400
+    orders = load_orders()
+    order = orders.get(tid) or {}
     try:
-        result = cashinpay_api('GET', '/transactions/' + tid)
-    except Exception as e:
-        return jsonify(ok=False, message=str(e)), 502
-    st = result.get('status')
-    if st == 'paid':
+        result = woovi_api('GET', '/charge/' + tid)
+    except Exception:
+        txid = order.get('transactionId')
+        if not txid or txid == tid:
+            raise
+        result = woovi_api('GET', '/charge/' + txid)
+    charge = result.get('charge') if isinstance(result.get('charge'), dict) else result
+    st = charge.get('status')
+    if st == 'COMPLETED':
         st = 'paid'
-    elif st == 'expired':
+    elif st == 'EXPIRED':
         st = 'expired'
-    elif st in ('cancelled', 'canceled', 'failed'):
+    elif st in ('CANCELLED', 'FAILED', 'REFUNDED'):
         st = 'failed'
     else:
         st = 'pending'
-    orders = load_orders()
     if tid in orders:
         orders[tid]['status'] = st
-        orders[tid]['cashinpay'] = {'paid_at': (result.get('paid_at') or '')}
         save_orders(orders)
     return jsonify(ok=True, status=st, transactionId=tid)
 
 
-def valid_webhook(raw, headers):
-    secret = os.environ.get('CASHINPAY_WEBHOOK_SECRET', '')
-    if not secret:
-        return False
-    try:
-        sig = headers.get('X-CashinPay-Signature', '')
-        expected = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected, sig)
-    except Exception:
-        return False
-
-
-@app.post('/api/webhooks/cashinpay')
+@app.post('/api/webhooks/woovi')
 def webhook():
-    raw = request.get_data()
-    if not valid_webhook(raw, request.headers):
-        return jsonify(received=False), 401
     try:
-        payload = json.loads(raw)
+        payload = request.get_json(silent=True) or {}
     except Exception:
-        return jsonify(received=False), 400
-    event = payload.get('event')
-    data = payload.get('data') or {}
-    tid = data.get('id')
-    line = json.dumps({'ts': int(time.time()), 'event': event, 'transactionId': tid}, ensure_ascii=False)
+        payload = {}
+    charge = payload.get('charge') if isinstance(payload.get('charge'), dict) else payload
+    corr = charge.get('correlationID') or payload.get('correlationID')
+    event = payload.get('event') or ''
+    line = json.dumps({'ts': int(time.time()), 'event': event, 'correlationID': corr}, ensure_ascii=False)
     try:
         with open(WEBHOOK_LOG, 'a', encoding='utf-8') as f:
             f.write(line + '\n')
     except Exception:
         pass
+    if not corr:
+        return jsonify(received=True), 200
     orders = load_orders()
-    if tid and tid in orders:
-        novo = 'paid' if event == 'transaction.paid' else ('expired' if event == 'transaction.expired' else None)
-        if novo:
-            orders[tid]['webhook_event'] = event
-            orders[tid]['status'] = novo
-            save_orders(orders)
+    if corr not in orders:
+        return jsonify(received=True), 200
+    # nunca confia no webhook: confirma o status direto na API
+    try:
+        result = woovi_api('GET', '/charge/' + corr)
+        ch = result.get('charge') if isinstance(result.get('charge'), dict) else result
+        st = ch.get('status')
+    except Exception:
+        return jsonify(received=True), 200
+    if st == 'COMPLETED':
+        orders[corr]['status'] = 'paid'
+        orders[corr]['webhook_event'] = event
+        save_orders(orders)
+    elif st == 'EXPIRED':
+        orders[corr]['status'] = 'expired'
+        orders[corr]['webhook_event'] = event
+        save_orders(orders)
     return jsonify(received=True), 200
-
-
-@app.get('/api/debug/net')
-def debug_net():
-    import socket, ssl
-    out = {}
-    try:
-        infos = socket.getaddrinfo('api.cashinpaybr.com', 443)
-        out['dns'] = sorted({i[4][0] for i in infos})
-    except Exception as e:
-        out['dns'] = repr(e)
-    try:
-        s = socket.create_connection(('api.cashinpaybr.com', 443), timeout=10)
-        out['tcp'] = 'ok'
-        s.close()
-    except Exception as e:
-        out['tcp'] = repr(e)
-    try:
-        ctx = ssl.create_default_context()
-        ss = ctx.wrap_socket(socket.create_connection(('api.cashinpaybr.com', 443), timeout=10), server_hostname='api.cashinpaybr.com')
-        out['tls'] = ss.version()
-        ss.close()
-    except Exception as e:
-        out['tls'] = repr(e)
-    try:
-        r = requests.get(CASHINPAY_BASE + '/balance', headers=cashinpay_headers(), timeout=15)
-        out['http'] = r.status_code
-    except Exception as e:
-        out['http'] = repr(e)
-    return jsonify(out)
 
 
 # ---------- site estatico ----------

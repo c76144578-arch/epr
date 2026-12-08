@@ -8,7 +8,5 @@ services:
     envVars:
       - key: SITE_DIR
         value: site
-      - key: CASHINPAY_API_KEY
-        sync: false
-      - key: CASHINPAY_WEBHOOK_SECRET
+      - key: WOOVI_APP_ID
         sync: false
