@@ -8,5 +8,5 @@ services:
     envVars:
       - key: SITE_DIR
         value: site
-      - key: WOOVI_APP_ID
+      - key: RAULSPAY_API_KEY
         sync: false

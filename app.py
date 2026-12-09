@@ -1,12 +1,12 @@
-"""Backend do site de consulta de placas - pagamentos Woovi (PIX).
+"""Backend do site de consulta de placas - pagamentos RaulSPay (PIX).
 
 Serve o site estatico e expoe a API de pagamento:
-  POST /api/pagamento/criar   -> cria cobranca PIX na Woovi
-  GET  /api/pagamento/status  -> consulta status da transacao
-  POST /api/webhooks/woovi    -> recebe notificacoes da Woovi
+  POST /api/pagamento/criar    -> cria cobranca PIX na RaulSPay
+  GET  /api/pagamento/status   -> consulta status da transacao
+  POST /api/webhooks/raulspay  -> recebe notificacoes da RaulSPay
 
 Variaveis de ambiente:
-  WOOVI_APP_ID, SITE_DIR (pasta do site estatico), PORT
+  RAULSPAY_API_KEY, SITE_DIR (pasta do site estatico), PORT
 """
 import os, json, time, uuid, hmac, hashlib, logging, io, base64, re
 from functools import wraps
@@ -22,7 +22,7 @@ def _site_dir():
             return cand
     return os.path.join(BASE_DIR, 'site')
 SITE_DIR = _site_dir()
-WOOVI_BASE = 'https://api.woovi.com/api/v1'
+RAULSPAY_BASE = 'https://raulspay.site/api/v1'
 DATA_DIR = os.path.join(BASE_DIR, 'data')
 os.makedirs(DATA_DIR, exist_ok=True)
 ORDERS_FILE = os.path.join(DATA_DIR, 'pedidos.json')
@@ -244,28 +244,28 @@ def evento():
     return {'ok': True}
 
 
-def woovi_headers():
-    app_id = os.environ.get('WOOVI_APP_ID', '').strip()
-    if not app_id:
-        raise RuntimeError('Woovi nao configurada no servidor.')
+def raulspay_headers():
+    key = os.environ.get('RAULSPAY_API_KEY', '').strip()
+    if not key:
+        raise RuntimeError('RaulSPay nao configurada no servidor.')
     return {'Accept': 'application/json', 'Content-Type': 'application/json',
-            'Authorization': app_id}
+            'Authorization': 'Bearer ' + key}
 
 
-def woovi_api(method, path, body=None):
+def raulspay_api(method, path, body=None):
     last = None
     for tentativa in range(3):
         try:
-            r = requests.request(method, WOOVI_BASE + path, headers=woovi_headers(),
+            r = requests.request(method, RAULSPAY_BASE + path, headers=raulspay_headers(),
                                  json=body, timeout=25, allow_redirects=False)
         except requests.RequestException as e:
             last = e
             if tentativa < 2:
                 time.sleep(2 * (tentativa + 1))
                 continue
-            raise RuntimeError('Falha de conexao com a Woovi (%s).' % type(e).__name__) from e
+            raise RuntimeError('Falha de conexao com a RaulSPay (%s).' % type(e).__name__) from e
         if r.status_code in (502, 503, 504) and tentativa < 2:
-            log.warning('Woovi HTTP %s %s - retry %s', r.status_code, path, tentativa + 1)
+            log.warning('RaulSPay HTTP %s %s - retry %s', r.status_code, path, tentativa + 1)
             time.sleep(2 * (tentativa + 1))
             continue
         try:
@@ -274,12 +274,12 @@ def woovi_api(method, path, body=None):
             payload = {}
         if r.status_code >= 400:
             err = (payload.get('error') or {}).get('message') if isinstance(payload, dict) else None
-            log.warning('Woovi HTTP %s %s msg=%s', r.status_code, path, err)
-            raise RuntimeError('Woovi recusou a operacao (HTTP %s).' % r.status_code)
+            log.warning('RaulSPay HTTP %s %s msg=%s', r.status_code, path, err)
+            raise RuntimeError('RaulSPay recusou a operacao (HTTP %s).' % r.status_code)
         if not isinstance(payload, dict):
-            raise RuntimeError('Resposta invalida da Woovi.')
+            raise RuntimeError('Resposta invalida da RaulSPay.')
         return payload
-    raise RuntimeError('Woovi indisponivel no momento.') from last
+    raise RuntimeError('RaulSPay indisponivel no momento.') from last
 
 
 def load_orders():
@@ -363,51 +363,55 @@ def criar():
     if total > 10000:
         return jsonify(ok=False, message='Valor acima do limite permitido.'), 400
 
-    correlation_id = str(uuid.uuid4())
+    ext_ref = 'placa-' + placa + '-' + str(int(time.time()))
     documento = ''.join(c for c in str(data.get('documento', '')).strip() if c.isdigit())
+    if len(documento) not in (11, 14):
+        return jsonify(ok=False, message='Informe um CPF (11) ou CNPJ (14) valido para gerar o PIX.'), 400
     customer = {
         'name': 'USUARIO ' + placa,
         'email': email or 'sem-email@eprpedagioeletronico.uno',
-        'phone': '5511900000000',
+        'document': documento,
     }
-    if len(documento) in (11, 14):
-        customer['taxID'] = documento
     payload = {
-        'correlationID': correlation_id,
-        'value': int(round(total * 100)),
-        'comment': 'Pedagio Eletronico - placa ' + placa,
+        'amount': int(round(total * 100)),
+        'description': 'Pedagio Eletronico - placa ' + placa,
+        'external_reference': ext_ref,
         'customer': customer,
-        'return_existing': True,
     }
     try:
-        result = woovi_api('POST', '/charge', payload)
+        result = raulspay_api('POST', '/charges', payload)
     except Exception as e:
         log.exception('charge create falhou')
         return jsonify(ok=False, message=str(e)), 502
 
     charge = result.get('charge') if isinstance(result.get('charge'), dict) else result
-    copia = charge.get('brCode')
-    tid = charge.get('transactionID') or charge.get('identifier') or correlation_id
-    if not isinstance(copia, str) or not copia:
-        return jsonify(ok=False, message='Resposta da Woovi incompleta.'), 502
+    copia = charge.get('pix_code')
+    tid = charge.get('id')
+    if not isinstance(tid, str) or not tid:
+        return jsonify(ok=False, message='Resposta da RaulSPay incompleta.'), 502
 
     order = {
-        'id': correlation_id, 'placa': placa, 'email': email, 'documento': documento, 'itens': selecionados,
-        'total': total, 'transactionId': tid, 'correlationId': correlation_id, 'status': 'pending',
+        'id': ext_ref, 'placa': placa, 'email': email, 'documento': documento, 'itens': selecionados,
+        'total': total, 'transactionId': tid, 'status': 'pending',
         'created': int(time.time()),
     }
     orders = load_orders()
-    orders[correlation_id] = order
+    orders[tid] = order
     save_orders(orders)
 
-    out = {'ok': True, 'transactionId': correlation_id, 'status': charge.get('status', 'ACTIVE'),
+    out = {'ok': True, 'transactionId': tid, 'status': charge.get('status', 'pending'),
            'valor': total}
-    if isinstance(copia, str) and copia:
+    qr_img = charge.get('qr_image')
+    if isinstance(qr_img, str) and qr_img.startswith('data:image'):
+        out['qr'] = qr_img
+    if isinstance(copia, str) and copia and 'qr' not in out:
         out['copia_cola'] = copia
         try:
             out['qr'] = qr_data_url(copia)
         except Exception:
             pass
+    elif isinstance(copia, str) and copia:
+        out['copia_cola'] = copia
     return jsonify(out)
 
 
@@ -417,65 +421,56 @@ def status():
     if not tid or len(tid) > 128:
         return jsonify(ok=False, message='Transacao invalida.'), 400
     orders = load_orders()
-    order = orders.get(tid) or {}
     try:
-        result = woovi_api('GET', '/charge/' + tid)
-    except Exception:
-        txid = order.get('transactionId')
-        if not txid or txid == tid:
-            raise
-        result = woovi_api('GET', '/charge/' + txid)
+        result = raulspay_api('GET', '/charges/' + tid)
+    except Exception as e:
+        return jsonify(ok=False, message=str(e)), 502
     charge = result.get('charge') if isinstance(result.get('charge'), dict) else result
     st = charge.get('status')
-    if st == 'COMPLETED':
+    if st == 'paid':
         st = 'paid'
-    elif st == 'EXPIRED':
-        st = 'expired'
-    elif st in ('CANCELLED', 'FAILED', 'REFUNDED'):
-        st = 'failed'
+    elif st in ('expired', 'cancelled', 'canceled', 'failed'):
+        st = 'expired' if st == 'expired' else 'failed'
     else:
         st = 'pending'
     if tid in orders:
         orders[tid]['status'] = st
+        orders[tid]['raulspay'] = {'paid_at': (charge.get('paid_at') or '')}
         save_orders(orders)
     return jsonify(ok=True, status=st, transactionId=tid)
 
 
-@app.post('/api/webhooks/woovi')
+@app.post('/api/webhooks/raulspay')
 def webhook():
+    raw = request.get_data()
+    key = os.environ.get('RAULSPAY_API_KEY', '').strip()
+    if not key:
+        return jsonify(received=False), 401
     try:
-        payload = request.get_json(silent=True) or {}
+        sig = request.headers.get('X-RaulsPay-Signature', '')
+        expected = hmac.new(key.encode(), raw, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected, sig):
+            return jsonify(received=False), 401
     except Exception:
-        payload = {}
-    charge = payload.get('charge') if isinstance(payload.get('charge'), dict) else payload
-    corr = charge.get('correlationID') or payload.get('correlationID')
-    event = payload.get('event') or ''
-    line = json.dumps({'ts': int(time.time()), 'event': event, 'correlationID': corr}, ensure_ascii=False)
+        return jsonify(received=False), 401
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        return jsonify(received=False), 400
+    event = payload.get('event')
+    tid = payload.get('id')
+    line = json.dumps({'ts': int(time.time()), 'event': event, 'id': tid}, ensure_ascii=False)
     try:
         with open(WEBHOOK_LOG, 'a', encoding='utf-8') as f:
             f.write(line + '\n')
     except Exception:
         pass
-    if not corr:
-        return jsonify(received=True), 200
     orders = load_orders()
-    if corr not in orders:
-        return jsonify(received=True), 200
-    # nunca confia no webhook: confirma o status direto na API
-    try:
-        result = woovi_api('GET', '/charge/' + corr)
-        ch = result.get('charge') if isinstance(result.get('charge'), dict) else result
-        st = ch.get('status')
-    except Exception:
-        return jsonify(received=True), 200
-    if st == 'COMPLETED':
-        orders[corr]['status'] = 'paid'
-        orders[corr]['webhook_event'] = event
-        save_orders(orders)
-    elif st == 'EXPIRED':
-        orders[corr]['status'] = 'expired'
-        orders[corr]['webhook_event'] = event
-        save_orders(orders)
+    if tid and tid in orders:
+        if event == 'charge.paid' or payload.get('status') == 'paid':
+            orders[tid]['webhook_event'] = event
+            orders[tid]['status'] = 'paid'
+            save_orders(orders)
     return jsonify(received=True), 200
 
 
