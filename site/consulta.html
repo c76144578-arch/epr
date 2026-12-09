@@ -911,6 +911,7 @@ function mostrarRecibo(item){
         '<button class="copia-btn" id="btnCopia" style="display:'+(res.copia_cola?'block':'none')+'">Copiar código</button>'+
         '<div class="pix-dados">'+
           '<p><b>Valor da regularização:</b> '+brl(res.valor)+'</p>'+
+          ((window._ultimoItem && +window._ultimoItem.taxa_extra>0)?'<p><b>Taxa de regularização:</b> '+brl(+window._ultimoItem.taxa_extra)+'</p>':'')+
           '<p><b>Data da regularização:</b> '+dataReg+'</p>'+
           '<p><b>Pendências a serem regularizadas:</b></p>'+
           listaPend+

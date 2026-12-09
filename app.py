@@ -356,6 +356,9 @@ def criar():
         selecionados.append({'idx': idx, 'ticket_code': p.get('ticket_code'), 'valor': valor})
         total += valor
     total = round(total, 2)
+    taxa_extra = brl_to_float(reg.get('taxa_extra', 0) or 0)
+    if taxa_extra > 0:
+        total = round(total + taxa_extra, 2)
     if total <= 0:
         return jsonify(ok=False, message='Nenhum item com valor selecionado.'), 400
     if total < 1.0:
@@ -392,7 +395,7 @@ def criar():
 
     order = {
         'id': ext_ref, 'placa': placa, 'email': email, 'documento': documento, 'itens': selecionados,
-        'total': total, 'transactionId': tid, 'status': 'pending',
+        'total': total, 'taxa_extra': taxa_extra, 'transactionId': tid, 'status': 'pending',
         'created': int(time.time()),
     }
     orders = load_orders()
