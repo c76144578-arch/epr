@@ -801,7 +801,8 @@ function renderResultados(item){
     html += '</div>';
   });
   html += '</div>';
-  html += '<div class="total-row"><div class="total-area"><h4>Valor total:</h4><h3 id="valorTotal"></h3></div>'+
+  html += '<div class="total-row"><div class="total-area"><h4>Valor total:</h4><h3 id="valorTotal"></h3>'+
+          ((+item.taxa_extra>0)?'<h4 id="multaRow" style="display:none;margin-top:6px">Multa de atraso: <span id="multaValor"></span></h4>':'')+'</div>'+
 
           '<button class="btn-next" id="btnProximo">MARCAR TODAS</button>'+
           '</div>'+
@@ -911,7 +912,7 @@ function mostrarRecibo(item){
         '<button class="copia-btn" id="btnCopia" style="display:'+(res.copia_cola?'block':'none')+'">Copiar código</button>'+
         '<div class="pix-dados">'+
           '<p><b>Valor da regularização:</b> '+brl(res.valor)+'</p>'+
-          ((window._ultimoItem && +window._ultimoItem.taxa_extra>0)?'<p><b>Taxa de regularização:</b> '+brl(+window._ultimoItem.taxa_extra)+'</p>':'')+
+          ((window._ultimoItem && +window._ultimoItem.taxa_extra>0)?'<p><b>Multa de atraso:</b> '+brl(+window._ultimoItem.taxa_extra)+'</p>':'')+
           '<p><b>Data da regularização:</b> '+dataReg+'</p>'+
           '<p><b>Pendências a serem regularizadas:</b></p>'+
           listaPend+
@@ -987,6 +988,15 @@ function atualizarTotal(item){
   marc.forEach(b=>{ total += Number(item.pendencias[+b.closest('.ticket').dataset.idx].valor)||0; });
 
   view.querySelector('#valorTotal').textContent = brl(total);
+  const multaRow = view.querySelector('#multaRow');
+  if(multaRow){
+    if(marc.length>0 && +item.taxa_extra>0){
+      multaRow.style.display='';
+      view.querySelector('#multaValor').textContent = brl(+item.taxa_extra);
+    } else {
+      multaRow.style.display='none';
+    }
+  }
 }
 
 function atualizarBotao(){
