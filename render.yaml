@@ -8,5 +8,5 @@ services:
     envVars:
       - key: SITE_DIR
         value: site
-      - key: SIRIUSPAY_SECRET_KEY
+      - key: ANUBIS_API_KEY
         sync: false

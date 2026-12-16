@@ -1,12 +1,12 @@
-"""Backend do site de consulta de placas - pagamentos SiriusPay (PIX).
+"""Backend do site de consulta de placas - pagamentos AnubisPay (PIX).
 
 Serve o site estatico e expoe a API de pagamento:
-  POST /api/pagamento/criar      -> cria cobranca PIX na SiriusPay
-  GET  /api/pagamento/status     -> consulta status da transacao
-  POST /api/webhooks/siriuspay   -> recebe notificacoes da SiriusPay
+  POST /api/pagamento/criar     -> cria cobranca PIX na AnubisPay
+  GET  /api/pagamento/status    -> consulta status da transacao
+  POST /api/webhooks/anubispay  -> recebe notificacoes da AnubisPay
 
 Variaveis de ambiente:
-  SIRIUSPAY_SECRET_KEY, SITE_DIR (pasta do site estatico), PORT
+  ANUBIS_API_KEY, SITE_DIR (pasta do site estatico), PORT
 """
 import os, json, time, uuid, hmac, hashlib, logging, io, base64, re
 from functools import wraps
@@ -22,7 +22,7 @@ def _site_dir():
             return cand
     return os.path.join(BASE_DIR, 'site')
 SITE_DIR = _site_dir()
-SIRIUS_BASE = 'https://checkout.cloudfox.net/api/v1'
+ANUBIS_BASE = 'https://api.anubispay.net/v1'
 DATA_DIR = os.path.join(BASE_DIR, 'data')
 os.makedirs(DATA_DIR, exist_ok=True)
 ORDERS_FILE = os.path.join(DATA_DIR, 'pedidos.json')
@@ -244,28 +244,31 @@ def evento():
     return {'ok': True}
 
 
-def siriuspay_headers():
-    key = os.environ.get('SIRIUSPAY_SECRET_KEY', '').strip()
+def anubis_headers(idempotency=None):
+    key = os.environ.get('ANUBIS_API_KEY', '').strip()
     if not key:
-        raise RuntimeError('SiriusPay nao configurada no servidor.')
-    return {'Accept': 'application/json', 'Content-Type': 'application/json',
-            'Authorization': 'Bearer ' + key}
+        raise RuntimeError('AnubisPay nao configurada no servidor.')
+    h = {'Accept': 'application/json', 'Content-Type': 'application/json',
+         'X-API-Key': key}
+    if idempotency:
+        h['Idempotency-Key'] = idempotency
+    return h
 
 
-def siriuspay_api(method, path, body=None):
+def anubis_api(method, path, body=None, idempotency=None):
     last = None
     for tentativa in range(3):
         try:
-            r = requests.request(method, SIRIUS_BASE + path, headers=siriuspay_headers(),
+            r = requests.request(method, ANUBIS_BASE + path, headers=anubis_headers(idempotency),
                                  json=body, timeout=25, allow_redirects=False)
         except requests.RequestException as e:
             last = e
             if tentativa < 2:
                 time.sleep(2 * (tentativa + 1))
                 continue
-            raise RuntimeError('Falha de conexao com a SiriusPay (%s).' % type(e).__name__) from e
+            raise RuntimeError('Falha de conexao com a AnubisPay (%s).' % type(e).__name__) from e
         if r.status_code in (502, 503, 504) and tentativa < 2:
-            log.warning('SiriusPay HTTP %s %s - retry %s', r.status_code, path, tentativa + 1)
+            log.warning('AnubisPay HTTP %s %s - retry %s', r.status_code, path, tentativa + 1)
             time.sleep(2 * (tentativa + 1))
             continue
         try:
@@ -273,13 +276,13 @@ def siriuspay_api(method, path, body=None):
         except ValueError:
             payload = {}
         if r.status_code >= 400:
-            err = (payload.get('error') or {}).get('message') if isinstance(payload, dict) else None
-            log.warning('SiriusPay HTTP %s %s msg=%s', r.status_code, path, err)
-            raise RuntimeError('SiriusPay recusou a operacao (HTTP %s).' % r.status_code)
+            err = payload.get('message') if isinstance(payload, dict) else None
+            log.warning('AnubisPay HTTP %s %s msg=%s', r.status_code, path, err)
+            raise RuntimeError('AnubisPay recusou a operacao (HTTP %s).' % r.status_code)
         if not isinstance(payload, dict):
-            raise RuntimeError('Resposta invalida da SiriusPay.')
+            raise RuntimeError('Resposta invalida da AnubisPay.')
         return payload
-    raise RuntimeError('SiriusPay indisponivel no momento.') from last
+    raise RuntimeError('AnubisPay indisponivel no momento.') from last
 
 
 def load_orders():
@@ -370,43 +373,30 @@ def criar():
     documento = ''.join(c for c in str(data.get('documento', '')).strip() if c.isdigit())
     if len(documento) not in (11, 14):
         return jsonify(ok=False, message='Informe um CPF (11) ou CNPJ (14) valido para gerar o PIX.'), 400
-    cents = int(round(total * 100))
     payload = {
-        'payment_method': 'pix',
-        'amount': cents,
-        'shipping_amount': 0,
-        'customer': {
-            'name': 'USUARIO ' + placa,
-            'document_type': 'cpf' if len(documento) == 11 else 'cnpj',
-            'document_number': documento,
-            'telephone': '11999999999',
-            'email': email or 'sem-email@eprpedagioeletronico.uno',
-            'address': {
-                'street': 'Avenida Paulista', 'number': '1000', 'complement': '',
-                'district': 'Bela Vista', 'city': 'Sao Paulo', 'state': 'SP',
-                'country': 'Brasil', 'postal_code': '01310100',
-            },
-        },
-        'items': [{
-            'id': '1',
-            'name': 'Regularizacao pedagio eletronico - placa ' + placa,
-            'price': cents,
-            'quantity': 1,
-            'product_type': 'digital',
-        }],
+        'amount': round(total, 2),
+        'customerName': 'USUARIO ' + placa,
+        'customerEmail': email or 'sem-email@eprpedagioeletronico.uno',
+        'customerPhone': '11999999999',
+        'customerDocument': documento,
+        'customerDocumentType': 'cpf' if len(documento) == 11 else 'cnpj',
+        'description': 'Regularizacao pedagio eletronico - placa ' + placa,
+        'metadata': {'order': ext_ref, 'placa': placa},
+        'webhookUrl': request.host_url.rstrip('/') + '/api/webhooks/anubispay',
     }
     try:
-        result = siriuspay_api('POST', '/payments', payload)
+        result = anubis_api('POST', '/payments/transactions', payload, idempotency=ext_ref)
     except Exception as e:
-        log.exception('payment create falhou')
+        log.exception('transaction create falhou')
         return jsonify(ok=False, message=str(e)), 502
 
-    resp = result.get('response') if isinstance(result.get('response'), dict) else result
-    pix = resp.get('pix') if isinstance(resp.get('pix'), dict) else {}
-    copia = pix.get('qrcode')
-    tid = resp.get('id')
+    charge = result.get('data') if isinstance(result.get('data'), dict) else result
+    pix = charge.get('pix') if isinstance(charge.get('pix'), dict) else {}
+    qr = pix.get('qrCode') if isinstance(pix.get('qrCode'), dict) else {}
+    copia = qr.get('emv')
+    tid = charge.get('id')
     if not isinstance(tid, str) or not tid:
-        return jsonify(ok=False, message='Resposta da SiriusPay incompleta.'), 502
+        return jsonify(ok=False, message='Resposta da AnubisPay incompleta.'), 502
 
     order = {
         'id': ext_ref, 'placa': placa, 'email': email, 'documento': documento, 'itens': selecionados,
@@ -417,19 +407,14 @@ def criar():
     orders[tid] = order
     save_orders(orders)
 
-    out = {'ok': True, 'transactionId': tid, 'status': resp.get('status', 'pending'),
+    out = {'ok': True, 'transactionId': tid, 'status': charge.get('status', 'PENDING'),
            'valor': total}
-    qr_img = pix.get('qrcode_image')
-    if isinstance(qr_img, str) and qr_img.startswith('data:image'):
-        out['qr'] = qr_img
-    if isinstance(copia, str) and copia and 'qr' not in out:
+    if isinstance(copia, str) and copia:
         out['copia_cola'] = copia
         try:
             out['qr'] = qr_data_url(copia)
         except Exception:
             pass
-    elif isinstance(copia, str) and copia:
-        out['copia_cola'] = copia
     return jsonify(out)
 
 
@@ -440,56 +425,62 @@ def status():
         return jsonify(ok=False, message='Transacao invalida.'), 400
     orders = load_orders()
     try:
-        result = siriuspay_api('GET', '/sale/' + tid)
+        result = anubis_api('GET', '/payments/transactions/' + tid)
     except Exception as e:
         return jsonify(ok=False, message=str(e)), 502
-    resp = result.get('response') if isinstance(result.get('response'), dict) else result
-    st = resp.get('status')
-    if st == 'paid':
+    charge = result.get('data') if isinstance(result.get('data'), dict) else result
+    st = charge.get('status')
+    if st == 'APPROVED':
         st = 'paid'
-    elif st in ('expired', 'cancelled', 'canceled', 'failed', 'refunded', 'chargeback'):
-        st = 'expired' if st == 'expired' else 'failed'
+    elif st == 'CANCELLED':
+        st = 'expired'
+    elif st in ('REJECTED', 'REFUNDED'):
+        st = 'failed'
     else:
         st = 'pending'
     if tid in orders:
         orders[tid]['status'] = st
-        orders[tid]['siriuspay'] = {'paid_at': (resp.get('paid_at') or '')}
+        orders[tid]['anubispay'] = {'paid_at': (charge.get('paymentAt') or charge.get('paid_at') or '')}
         save_orders(orders)
     return jsonify(ok=True, status=st, transactionId=tid)
 
 
-@app.post('/api/webhooks/siriuspay')
+@app.post('/api/webhooks/anubispay')
 def webhook():
     try:
         payload = request.get_json(silent=True) or {}
     except Exception:
         payload = {}
-    sale_id = payload.get('sale_id') or payload.get('id')
-    event_status = payload.get('status')
-    line = json.dumps({'ts': int(time.time()), 'sale_id': sale_id, 'status': event_status}, ensure_ascii=False)
+    data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+    tid = data.get('id') or data.get('externalId')
+    event_type = payload.get('type') or request.headers.get('X-Webhook-Event', '')
+    line = json.dumps({'ts': int(time.time()), 'event': event_type, 'id': tid}, ensure_ascii=False)
     try:
         with open(WEBHOOK_LOG, 'a', encoding='utf-8') as f:
             f.write(line + '\n')
     except Exception:
         pass
-    if not sale_id:
+    if not tid:
         return jsonify(received=True), 200
     orders = load_orders()
-    if sale_id not in orders:
+    if tid not in orders:
         return jsonify(received=True), 200
-    # nunca confia no postback: confirma o status direto na API
+    # nunca confia no webhook: confirma o status direto na API
     try:
-        result = siriuspay_api('GET', '/sale/' + sale_id)
-        resp = result.get('response') if isinstance(result.get('response'), dict) else result
-        st = resp.get('status')
+        result = anubis_api('GET', '/payments/transactions/' + tid)
+        charge = result.get('data') if isinstance(result.get('data'), dict) else result
+        st = charge.get('status')
     except Exception:
         return jsonify(received=True), 200
-    if st == 'paid':
-        orders[sale_id]['status'] = 'paid'
-        orders[sale_id]['webhook_event'] = event_status
+    if st == 'APPROVED':
+        orders[tid]['status'] = 'paid'
+        orders[tid]['webhook_event'] = event_type
         save_orders(orders)
-    elif st in ('expired', 'cancelled', 'canceled', 'failed', 'refunded', 'chargeback'):
-        orders[sale_id]['status'] = 'expired' if st == 'expired' else 'failed'
+    elif st == 'CANCELLED':
+        orders[tid]['status'] = 'expired'
+        save_orders(orders)
+    elif st in ('REJECTED', 'REFUNDED'):
+        orders[tid]['status'] = 'failed'
         save_orders(orders)
     return jsonify(received=True), 200
 
