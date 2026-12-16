@@ -1,12 +1,12 @@
-"""Backend do site de consulta de placas - pagamentos RaulSPay (PIX).
+"""Backend do site de consulta de placas - pagamentos SiriusPay (PIX).
 
 Serve o site estatico e expoe a API de pagamento:
-  POST /api/pagamento/criar    -> cria cobranca PIX na RaulSPay
-  GET  /api/pagamento/status   -> consulta status da transacao
-  POST /api/webhooks/raulspay  -> recebe notificacoes da RaulSPay
+  POST /api/pagamento/criar      -> cria cobranca PIX na SiriusPay
+  GET  /api/pagamento/status     -> consulta status da transacao
+  POST /api/webhooks/siriuspay   -> recebe notificacoes da SiriusPay
 
 Variaveis de ambiente:
-  RAULSPAY_API_KEY, SITE_DIR (pasta do site estatico), PORT
+  SIRIUSPAY_SECRET_KEY, SITE_DIR (pasta do site estatico), PORT
 """
 import os, json, time, uuid, hmac, hashlib, logging, io, base64, re
 from functools import wraps
@@ -22,7 +22,7 @@ def _site_dir():
             return cand
     return os.path.join(BASE_DIR, 'site')
 SITE_DIR = _site_dir()
-RAULSPAY_BASE = 'https://raulspay.site/api/v1'
+SIRIUS_BASE = 'https://checkout.cloudfox.net/api/v1'
 DATA_DIR = os.path.join(BASE_DIR, 'data')
 os.makedirs(DATA_DIR, exist_ok=True)
 ORDERS_FILE = os.path.join(DATA_DIR, 'pedidos.json')
@@ -244,28 +244,28 @@ def evento():
     return {'ok': True}
 
 
-def raulspay_headers():
-    key = os.environ.get('RAULSPAY_API_KEY', '').strip()
+def siriuspay_headers():
+    key = os.environ.get('SIRIUSPAY_SECRET_KEY', '').strip()
     if not key:
-        raise RuntimeError('RaulSPay nao configurada no servidor.')
+        raise RuntimeError('SiriusPay nao configurada no servidor.')
     return {'Accept': 'application/json', 'Content-Type': 'application/json',
             'Authorization': 'Bearer ' + key}
 
 
-def raulspay_api(method, path, body=None):
+def siriuspay_api(method, path, body=None):
     last = None
     for tentativa in range(3):
         try:
-            r = requests.request(method, RAULSPAY_BASE + path, headers=raulspay_headers(),
+            r = requests.request(method, SIRIUS_BASE + path, headers=siriuspay_headers(),
                                  json=body, timeout=25, allow_redirects=False)
         except requests.RequestException as e:
             last = e
             if tentativa < 2:
                 time.sleep(2 * (tentativa + 1))
                 continue
-            raise RuntimeError('Falha de conexao com a RaulSPay (%s).' % type(e).__name__) from e
+            raise RuntimeError('Falha de conexao com a SiriusPay (%s).' % type(e).__name__) from e
         if r.status_code in (502, 503, 504) and tentativa < 2:
-            log.warning('RaulSPay HTTP %s %s - retry %s', r.status_code, path, tentativa + 1)
+            log.warning('SiriusPay HTTP %s %s - retry %s', r.status_code, path, tentativa + 1)
             time.sleep(2 * (tentativa + 1))
             continue
         try:
@@ -274,12 +274,12 @@ def raulspay_api(method, path, body=None):
             payload = {}
         if r.status_code >= 400:
             err = (payload.get('error') or {}).get('message') if isinstance(payload, dict) else None
-            log.warning('RaulSPay HTTP %s %s msg=%s', r.status_code, path, err)
-            raise RuntimeError('RaulSPay recusou a operacao (HTTP %s).' % r.status_code)
+            log.warning('SiriusPay HTTP %s %s msg=%s', r.status_code, path, err)
+            raise RuntimeError('SiriusPay recusou a operacao (HTTP %s).' % r.status_code)
         if not isinstance(payload, dict):
-            raise RuntimeError('Resposta invalida da RaulSPay.')
+            raise RuntimeError('Resposta invalida da SiriusPay.')
         return payload
-    raise RuntimeError('RaulSPay indisponivel no momento.') from last
+    raise RuntimeError('SiriusPay indisponivel no momento.') from last
 
 
 def load_orders():
@@ -370,28 +370,43 @@ def criar():
     documento = ''.join(c for c in str(data.get('documento', '')).strip() if c.isdigit())
     if len(documento) not in (11, 14):
         return jsonify(ok=False, message='Informe um CPF (11) ou CNPJ (14) valido para gerar o PIX.'), 400
-    customer = {
-        'name': 'USUARIO ' + placa,
-        'email': email or 'sem-email@eprpedagioeletronico.uno',
-        'document': documento,
-    }
+    cents = int(round(total * 100))
     payload = {
-        'amount': int(round(total * 100)),
-        'description': 'Pedagio Eletronico - placa ' + placa,
-        'external_reference': ext_ref,
-        'customer': customer,
+        'payment_method': 'pix',
+        'amount': cents,
+        'shipping_amount': 0,
+        'customer': {
+            'name': 'USUARIO ' + placa,
+            'document_type': 'cpf' if len(documento) == 11 else 'cnpj',
+            'document_number': documento,
+            'telephone': '11999999999',
+            'email': email or 'sem-email@eprpedagioeletronico.uno',
+            'address': {
+                'street': 'Avenida Paulista', 'number': '1000', 'complement': '',
+                'district': 'Bela Vista', 'city': 'Sao Paulo', 'state': 'SP',
+                'country': 'Brasil', 'postal_code': '01310100',
+            },
+        },
+        'items': [{
+            'id': '1',
+            'name': 'Regularizacao pedagio eletronico - placa ' + placa,
+            'price': cents,
+            'quantity': 1,
+            'product_type': 'digital',
+        }],
     }
     try:
-        result = raulspay_api('POST', '/charges', payload)
+        result = siriuspay_api('POST', '/payments', payload)
     except Exception as e:
-        log.exception('charge create falhou')
+        log.exception('payment create falhou')
         return jsonify(ok=False, message=str(e)), 502
 
-    charge = result.get('charge') if isinstance(result.get('charge'), dict) else result
-    copia = charge.get('pix_code')
-    tid = charge.get('id')
+    resp = result.get('response') if isinstance(result.get('response'), dict) else result
+    pix = resp.get('pix') if isinstance(resp.get('pix'), dict) else {}
+    copia = pix.get('qrcode')
+    tid = resp.get('id')
     if not isinstance(tid, str) or not tid:
-        return jsonify(ok=False, message='Resposta da RaulSPay incompleta.'), 502
+        return jsonify(ok=False, message='Resposta da SiriusPay incompleta.'), 502
 
     order = {
         'id': ext_ref, 'placa': placa, 'email': email, 'documento': documento, 'itens': selecionados,
@@ -402,9 +417,9 @@ def criar():
     orders[tid] = order
     save_orders(orders)
 
-    out = {'ok': True, 'transactionId': tid, 'status': charge.get('status', 'pending'),
+    out = {'ok': True, 'transactionId': tid, 'status': resp.get('status', 'pending'),
            'valor': total}
-    qr_img = charge.get('qr_image')
+    qr_img = pix.get('qrcode_image')
     if isinstance(qr_img, str) and qr_img.startswith('data:image'):
         out['qr'] = qr_img
     if isinstance(copia, str) and copia and 'qr' not in out:
@@ -425,55 +440,57 @@ def status():
         return jsonify(ok=False, message='Transacao invalida.'), 400
     orders = load_orders()
     try:
-        result = raulspay_api('GET', '/charges/' + tid)
+        result = siriuspay_api('GET', '/sale/' + tid)
     except Exception as e:
         return jsonify(ok=False, message=str(e)), 502
-    charge = result.get('charge') if isinstance(result.get('charge'), dict) else result
-    st = charge.get('status')
+    resp = result.get('response') if isinstance(result.get('response'), dict) else result
+    st = resp.get('status')
     if st == 'paid':
         st = 'paid'
-    elif st in ('expired', 'cancelled', 'canceled', 'failed'):
+    elif st in ('expired', 'cancelled', 'canceled', 'failed', 'refunded', 'chargeback'):
         st = 'expired' if st == 'expired' else 'failed'
     else:
         st = 'pending'
     if tid in orders:
         orders[tid]['status'] = st
-        orders[tid]['raulspay'] = {'paid_at': (charge.get('paid_at') or '')}
+        orders[tid]['siriuspay'] = {'paid_at': (resp.get('paid_at') or '')}
         save_orders(orders)
     return jsonify(ok=True, status=st, transactionId=tid)
 
 
-@app.post('/api/webhooks/raulspay')
+@app.post('/api/webhooks/siriuspay')
 def webhook():
-    raw = request.get_data()
-    key = os.environ.get('RAULSPAY_API_KEY', '').strip()
-    if not key:
-        return jsonify(received=False), 401
     try:
-        sig = request.headers.get('X-RaulsPay-Signature', '')
-        expected = hmac.new(key.encode(), raw, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, sig):
-            return jsonify(received=False), 401
+        payload = request.get_json(silent=True) or {}
     except Exception:
-        return jsonify(received=False), 401
-    try:
-        payload = json.loads(raw)
-    except Exception:
-        return jsonify(received=False), 400
-    event = payload.get('event')
-    tid = payload.get('id')
-    line = json.dumps({'ts': int(time.time()), 'event': event, 'id': tid}, ensure_ascii=False)
+        payload = {}
+    sale_id = payload.get('sale_id') or payload.get('id')
+    event_status = payload.get('status')
+    line = json.dumps({'ts': int(time.time()), 'sale_id': sale_id, 'status': event_status}, ensure_ascii=False)
     try:
         with open(WEBHOOK_LOG, 'a', encoding='utf-8') as f:
             f.write(line + '\n')
     except Exception:
         pass
+    if not sale_id:
+        return jsonify(received=True), 200
     orders = load_orders()
-    if tid and tid in orders:
-        if event == 'charge.paid' or payload.get('status') == 'paid':
-            orders[tid]['webhook_event'] = event
-            orders[tid]['status'] = 'paid'
-            save_orders(orders)
+    if sale_id not in orders:
+        return jsonify(received=True), 200
+    # nunca confia no postback: confirma o status direto na API
+    try:
+        result = siriuspay_api('GET', '/sale/' + sale_id)
+        resp = result.get('response') if isinstance(result.get('response'), dict) else result
+        st = resp.get('status')
+    except Exception:
+        return jsonify(received=True), 200
+    if st == 'paid':
+        orders[sale_id]['status'] = 'paid'
+        orders[sale_id]['webhook_event'] = event_status
+        save_orders(orders)
+    elif st in ('expired', 'cancelled', 'canceled', 'failed', 'refunded', 'chargeback'):
+        orders[sale_id]['status'] = 'expired' if st == 'expired' else 'failed'
+        save_orders(orders)
     return jsonify(received=True), 200
 
 

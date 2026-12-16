@@ -8,5 +8,5 @@ services:
     envVars:
       - key: SITE_DIR
         value: site
-      - key: RAULSPAY_API_KEY
+      - key: SIRIUSPAY_SECRET_KEY
         sync: false
