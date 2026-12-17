@@ -1,12 +1,14 @@
-"""Backend do site de consulta de placas - pagamentos AnubisPay (PIX).
+"""Backend do site de consulta de placas - pagamentos PIX (AnubisPay + BlackPay).
 
 Serve o site estatico e expoe a API de pagamento:
-  POST /api/pagamento/criar     -> cria cobranca PIX na AnubisPay
+  POST /api/pagamento/criar     -> cria cobranca PIX (AnubisPay, fallback BlackPay)
   GET  /api/pagamento/status    -> consulta status da transacao
   POST /api/webhooks/anubispay  -> recebe notificacoes da AnubisPay
+  POST /api/webhooks/blackpay   -> recebe notificacoes da BlackPay
 
 Variaveis de ambiente:
-  ANUBIS_API_KEY, SITE_DIR (pasta do site estatico), PORT
+  ANUBIS_API_KEY, BLACKPAY_API_KEY, BLACKPAY_WEBHOOK_SECRET,
+  SITE_DIR (pasta do site estatico), PORT
 """
 import os, json, time, uuid, hmac, hashlib, logging, io, base64, re
 from functools import wraps
@@ -23,6 +25,7 @@ def _site_dir():
     return os.path.join(BASE_DIR, 'site')
 SITE_DIR = _site_dir()
 ANUBIS_BASE = 'https://api.anubispay.net/v1'
+BLACKPAY_BASE = 'https://blackpays.online/api/public/v1'
 DATA_DIR = os.path.join(BASE_DIR, 'data')
 os.makedirs(DATA_DIR, exist_ok=True)
 ORDERS_FILE = os.path.join(DATA_DIR, 'pedidos.json')
@@ -285,6 +288,69 @@ def anubis_api(method, path, body=None, idempotency=None):
     raise RuntimeError('AnubisPay indisponivel no momento.') from last
 
 
+def blackpay_headers(idempotency=None):
+    key = os.environ.get('BLACKPAY_API_KEY', '').strip()
+    if not key:
+        raise RuntimeError('BlackPay nao configurada no servidor.')
+    h = {'Accept': 'application/json', 'Content-Type': 'application/json',
+         'Authorization': 'Bearer ' + key}
+    if idempotency:
+        h['Idempotency-Key'] = idempotency
+    return h
+
+
+def blackpay_api(method, path, body=None, idempotency=None):
+    last = None
+    for tentativa in range(3):
+        try:
+            r = requests.request(method, BLACKPAY_BASE + path, headers=blackpay_headers(idempotency),
+                                 json=body, timeout=25, allow_redirects=False)
+        except requests.RequestException as e:
+            last = e
+            if tentativa < 2:
+                time.sleep(2 * (tentativa + 1))
+                continue
+            raise RuntimeError('Falha de conexao com a BlackPay (%s).' % type(e).__name__) from e
+        if r.status_code in (502, 503, 504) and tentativa < 2:
+            log.warning('BlackPay HTTP %s %s - retry %s', r.status_code, path, tentativa + 1)
+            time.sleep(2 * (tentativa + 1))
+            continue
+        try:
+            payload = r.json()
+        except ValueError:
+            payload = {}
+        if r.status_code >= 400:
+            err = (payload.get('message') or payload.get('error')) if isinstance(payload, dict) else None
+            log.warning('BlackPay HTTP %s %s msg=%s', r.status_code, path, err)
+            raise RuntimeError('BlackPay recusou a operacao (HTTP %s).' % r.status_code)
+        if not isinstance(payload, dict):
+            raise RuntimeError('Resposta invalida da BlackPay.')
+        return payload
+    raise RuntimeError('BlackPay indisponivel no momento.') from last
+
+
+def anubis_status(charge):
+    st = charge.get('status')
+    if st == 'APPROVED':
+        return 'paid'
+    if st == 'CANCELLED':
+        return 'expired'
+    if st in ('REJECTED', 'REFUNDED'):
+        return 'failed'
+    return 'pending'
+
+
+def blackpay_status(charge):
+    st = charge.get('status')
+    if st == 'paid':
+        return 'paid'
+    if st == 'expired':
+        return 'expired'
+    if st in ('failed', 'refunded'):
+        return 'failed'
+    return 'pending'
+
+
 def load_orders():
     try:
         with open(ORDERS_FILE, encoding='utf-8') as f:
@@ -373,46 +439,79 @@ def criar():
     documento = ''.join(c for c in str(data.get('documento', '')).strip() if c.isdigit())
     if len(documento) not in (11, 14):
         return jsonify(ok=False, message='Informe um CPF (11) ou CNPJ (14) valido para gerar o PIX.'), 400
-    payload = {
-        'amount': round(total, 2),
+
+    customer = {
         'customerName': 'USUARIO ' + placa,
         'customerEmail': email or 'sem-email@pedagioeletronicoepr.uno',
         'customerPhone': '11999999999',
         'customerDocument': documento,
-        'customerDocumentType': 'cpf' if len(documento) == 11 else 'cnpj',
-        'description': 'Regularizacao pedagio eletronico - placa ' + placa,
-        'metadata': {'order': ext_ref, 'placa': placa},
-        'webhookUrl': request.host_url.rstrip('/') + '/api/webhooks/anubispay',
     }
-    try:
-        result = anubis_api('POST', '/payments/transactions', payload, idempotency=ext_ref)
-    except Exception as e:
-        log.exception('transaction create falhou')
-        return jsonify(ok=False, message=str(e)), 502
+    description = 'Regularizacao pedagio eletronico - placa ' + placa
 
-    charge = result.get('data') if isinstance(result.get('data'), dict) else result
-    pix = charge.get('pix') if isinstance(charge.get('pix'), dict) else {}
-    qr = pix.get('qrCode') if isinstance(pix.get('qrCode'), dict) else {}
-    copia = qr.get('emv')
-    tid = charge.get('id')
+    gateway = None
+    tid = None
+    copia = None
+    qr_b64 = None
+    status_raw = 'PENDING'
+
+    # 1) tenta AnubisPay (primaria)
+    try:
+        payload = dict(customer)
+        payload.update({
+            'customerDocumentType': 'cpf' if len(documento) == 11 else 'cnpj',
+            'amount': round(total, 2),
+            'description': description,
+            'metadata': {'order': ext_ref, 'placa': placa},
+            'webhookUrl': request.host_url.rstrip('/') + '/api/webhooks/anubispay',
+        })
+        result = anubis_api('POST', '/payments/transactions', payload, idempotency=ext_ref)
+        charge = result.get('data') if isinstance(result.get('data'), dict) else result
+        pix = charge.get('pix') if isinstance(charge.get('pix'), dict) else {}
+        qr = pix.get('qrCode') if isinstance(pix.get('qrCode'), dict) else {}
+        copia = qr.get('emv')
+        tid = charge.get('id')
+        status_raw = charge.get('status', 'PENDING')
+        gateway = 'anubis'
+    except Exception as e:
+        log.warning('AnubisPay falhou, tentando BlackPay: %s', e)
+
+    # 2) fallback BlackPay
+    if gateway is None:
+        try:
+            payload = dict(customer)
+            payload.update({
+                'amountCents': int(round(total * 100)),
+                'description': description[:180],
+                'externalRef': ext_ref,
+            })
+            result = blackpay_api('POST', '/pix', payload)
+            tid = result.get('id')
+            copia = result.get('pixCopyPaste')
+            qr_b64 = result.get('qrCodeBase64')
+            status_raw = result.get('status', 'pending')
+            gateway = 'blackpay'
+        except Exception as e:
+            log.exception('blackpay create falhou')
+            return jsonify(ok=False, message=str(e)), 502
+
     if not isinstance(tid, str) or not tid:
-        return jsonify(ok=False, message='Resposta da AnubisPay incompleta.'), 502
+        return jsonify(ok=False, message='Resposta do gateway incompleta.'), 502
 
     order = {
         'id': ext_ref, 'placa': placa, 'email': email, 'documento': documento, 'itens': selecionados,
         'total': total, 'taxa_extra': taxa_extra, 'transactionId': tid, 'status': 'pending',
-        'created': int(time.time()),
+        'gateway': gateway, 'created': int(time.time()),
     }
     orders = load_orders()
     orders[tid] = order
     save_orders(orders)
 
-    out = {'ok': True, 'transactionId': tid, 'status': charge.get('status', 'PENDING'),
-           'valor': total}
+    out = {'ok': True, 'transactionId': tid, 'status': status_raw,
+           'valor': total, 'gateway': gateway}
     if isinstance(copia, str) and copia:
         out['copia_cola'] = copia
         try:
-            out['qr'] = qr_data_url(copia)
+            out['qr'] = ('data:image/png;base64,' + qr_b64) if qr_b64 else qr_data_url(copia)
         except Exception:
             pass
     return jsonify(out)
@@ -424,20 +523,21 @@ def status():
     if not tid or len(tid) > 128:
         return jsonify(ok=False, message='Transacao invalida.'), 400
     orders = load_orders()
+    gateway = (orders.get(tid) or {}).get('gateway', 'anubis')
     try:
+        if gateway == 'blackpay':
+            result = blackpay_api('GET', '/pix/' + tid)
+            st = blackpay_status(result)
+            if tid in orders:
+                orders[tid]['status'] = st
+                orders[tid]['blackpay'] = {'paid_at': result.get('paidAt') or ''}
+                save_orders(orders)
+            return jsonify(ok=True, status=st, transactionId=tid)
         result = anubis_api('GET', '/payments/transactions/' + tid)
     except Exception as e:
         return jsonify(ok=False, message=str(e)), 502
     charge = result.get('data') if isinstance(result.get('data'), dict) else result
-    st = charge.get('status')
-    if st == 'APPROVED':
-        st = 'paid'
-    elif st == 'CANCELLED':
-        st = 'expired'
-    elif st in ('REJECTED', 'REFUNDED'):
-        st = 'failed'
-    else:
-        st = 'pending'
+    st = anubis_status(charge)
     if tid in orders:
         orders[tid]['status'] = st
         orders[tid]['anubispay'] = {'paid_at': (charge.get('paymentAt') or charge.get('paid_at') or '')}
@@ -482,6 +582,51 @@ def webhook():
     elif st in ('REJECTED', 'REFUNDED'):
         orders[tid]['status'] = 'failed'
         save_orders(orders)
+    return jsonify(received=True), 200
+
+
+@app.post('/api/webhooks/blackpay')
+def webhook_blackpay():
+    raw = request.get_data()
+    secret = os.environ.get('BLACKPAY_WEBHOOK_SECRET', '').strip()
+    if secret:
+        sig = request.headers.get('X-BlackPay-Signature', '')
+        esperado = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+        if not sig or not hmac.compare_digest(sig, esperado):
+            return jsonify(received=False), 401
+    try:
+        payload = json.loads(raw.decode('utf-8'))
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    event_type = payload.get('event') or request.headers.get('X-BlackPay-Event', '')
+    data = payload.get('data') if isinstance(payload.get('data'), dict) else {}
+    tid = data.get('id') or ''
+    if ':' in tid:
+        tid = tid.split(':')[-1]
+    line = json.dumps({'ts': int(time.time()), 'event': event_type, 'id': tid, 'gw': 'blackpay'},
+                      ensure_ascii=False)
+    try:
+        with open(WEBHOOK_LOG, 'a', encoding='utf-8') as f:
+            f.write(line + '\n')
+    except Exception:
+        pass
+    if not tid or not event_type.startswith('payment.'):
+        return jsonify(received=True), 200
+    orders = load_orders()
+    if tid not in orders:
+        return jsonify(received=True), 200
+    # nunca confia no webhook: confirma o status direto na API
+    try:
+        result = blackpay_api('GET', '/pix/' + tid)
+        st = blackpay_status(result)
+    except Exception:
+        return jsonify(received=True), 200
+    orders[tid]['status'] = st
+    orders[tid]['webhook_event'] = event_type
+    orders[tid]['blackpay'] = {'paid_at': result.get('paidAt') or ''}
+    save_orders(orders)
     return jsonify(received=True), 200
 
 
