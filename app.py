@@ -376,7 +376,7 @@ def criar():
     payload = {
         'amount': round(total, 2),
         'customerName': 'USUARIO ' + placa,
-        'customerEmail': email or 'sem-email@eprpedagioeletronico.uno',
+        'customerEmail': email or 'sem-email@pedagioeletronicoepr.uno',
         'customerPhone': '11999999999',
         'customerDocument': documento,
         'customerDocumentType': 'cpf' if len(documento) == 11 else 'cnpj',
