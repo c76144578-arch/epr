@@ -125,10 +125,16 @@ def stats():
         f'<tr><td>{c.get("ts","")}</td><td>{c.get("nome","")}</td><td>{c.get("cpf","")}</td>'
         f'<td>{c.get("email","")}</td><td>{c.get("telefone","")}</td><td>{c.get("placa","")}</td></tr>'
         for c in cads)
+    evs_hoje = h.get('eventos', {})
+    pix_resumo = (f'PIX gerados: <b>{evs_hoje.get("gerou_pix", 0)}</b> | '
+                  f'pagos: <b style="color:#71cc98">{evs_hoje.get("pix_pago", 0)}</b> | '
+                  f'expirados: {evs_hoje.get("pix_expirou", 0)} | '
+                  f'falhos: {evs_hoje.get("pix_falhou", 0)}')
     html = f'''<!doctype html><html><head><meta charset="utf-8"><title>Stats</title>
 <style>body{{font-family:Arial;background:#003057;color:#fff;padding:30px}}table{{border-collapse:collapse}}td,th{{border:1px solid #71cc98;padding:8px 18px}}h2{{color:#71cc98}}</style></head><body>
 <h1 style="color:#71cc98">Visitas</h1>
 <p>Hoje: <b>{h["total"]}</b> visitas | <b>{len(h["unicos"])}</b> visitantes únicos | <b>{ips_hoje}</b> IPs distintos</p>
+<p>{pix_resumo}</p>
 <p>Total geral: <b>{total_geral}</b> visitas</p>
 <h2>Ações de hoje (UTC)</h2>
 <table><tr><th>Ação</th><th>Vezes</th></tr>{ev_rows}</table>
@@ -220,22 +226,18 @@ def login():
     return {'ok': False, 'message': 'E-mail ou senha incorretos.'}, 401
 
 
-@app.post('/api/evento')
-def evento():
-    data = request.get_json(silent=True) or {}
-    ev = ''.join(c for c in str(data.get('ev', '')) if c.isalnum() or c in '_-')[:40]
-    placa = ''.join(c for c in str(data.get('placa', '')).upper() if c.isalnum())[:10]
-    if not ev:
-        return {'ok': False}, 400
+def _registrar_evento(ev, placa='', ip=''):
     dia = time.strftime('%Y-%m-%d', time.gmtime())
-    ip_raw = (request.headers.get('X-Forwarded-For') or request.remote_addr or '').split(',')[0].strip()
-    partes = ip_raw.split('.')
-    ip_mask = '.'.join(partes[:2]) + '.x.x' if len(partes) == 4 else ip_raw[:6] + '…'
+    if not ip:
+        ip = 'srv'
+    else:
+        partes = ip.split('.')
+        ip = '.'.join(partes[:2]) + '.x.x' if len(partes) == 4 else ip[:6] + '…'
     v = _load_visits()
     d = v.setdefault(dia, {'total': 0, 'unicos': [], 'log': []})
     d.setdefault('log', []).append({
         't': time.strftime('%H:%M:%S', time.gmtime()),
-        'ip': ip_mask,
+        'ip': ip,
         'ev': ev,
         'placa': placa,
     })
@@ -244,6 +246,17 @@ def evento():
     evs = d.setdefault('eventos', {})
     evs[ev] = evs.get(ev, 0) + 1
     _save_visits(v)
+
+
+@app.post('/api/evento')
+def evento():
+    data = request.get_json(silent=True) or {}
+    ev = ''.join(c for c in str(data.get('ev', '')) if c.isalnum() or c in '_-')[:40]
+    placa = ''.join(c for c in str(data.get('placa', '')).upper() if c.isalnum())[:10]
+    if not ev:
+        return {'ok': False}, 400
+    ip_raw = (request.headers.get('X-Forwarded-For') or request.remote_addr or '').split(',')[0].strip()
+    _registrar_evento(ev, placa, ip_raw)
     return {'ok': True}
 
 
@@ -338,6 +351,15 @@ def anubis_status(charge):
     if st in ('REJECTED', 'REFUNDED'):
         return 'failed'
     return 'pending'
+
+
+def _evento_status(st, placa):
+    if st == 'paid':
+        _registrar_evento('pix_pago', placa)
+    elif st == 'expired':
+        _registrar_evento('pix_expirou', placa)
+    elif st == 'failed':
+        _registrar_evento('pix_falhou', placa)
 
 
 def blackpay_status(charge):
@@ -506,6 +528,7 @@ def criar():
     orders = load_orders()
     orders[tid] = order
     save_orders(orders)
+    _registrar_evento('gerou_pix', placa)
 
     out = {'ok': True, 'transactionId': tid, 'status': status_raw,
            'valor': total, 'gateway': gateway}
@@ -530,9 +553,12 @@ def status():
             result = blackpay_api('GET', '/pix/' + tid)
             st = blackpay_status(result)
             if tid in orders:
+                ant = orders[tid].get('status')
                 orders[tid]['status'] = st
                 orders[tid]['blackpay'] = {'paid_at': result.get('paidAt') or ''}
                 save_orders(orders)
+                if ant != st:
+                    _evento_status(st, orders[tid].get('placa', ''))
             return jsonify(ok=True, status=st, transactionId=tid)
         result = anubis_api('GET', '/payments/transactions/' + tid)
     except Exception as e:
@@ -540,9 +566,12 @@ def status():
     charge = result.get('data') if isinstance(result.get('data'), dict) else result
     st = anubis_status(charge)
     if tid in orders:
+        ant = orders[tid].get('status')
         orders[tid]['status'] = st
         orders[tid]['anubispay'] = {'paid_at': (charge.get('paymentAt') or charge.get('paid_at') or '')}
         save_orders(orders)
+        if ant != st:
+            _evento_status(st, orders[tid].get('placa', ''))
     return jsonify(ok=True, status=st, transactionId=tid)
 
 
@@ -573,16 +602,21 @@ def webhook():
         st = charge.get('status')
     except Exception:
         return jsonify(received=True), 200
+    ant = orders[tid].get('status')
+    novo = None
     if st == 'APPROVED':
         orders[tid]['status'] = 'paid'
         orders[tid]['webhook_event'] = event_type
-        save_orders(orders)
+        novo = 'paid'
     elif st == 'CANCELLED':
         orders[tid]['status'] = 'expired'
-        save_orders(orders)
+        novo = 'expired'
     elif st in ('REJECTED', 'REFUNDED'):
         orders[tid]['status'] = 'failed'
+        novo = 'failed'
+    if novo and ant != novo:
         save_orders(orders)
+        _evento_status(novo, orders[tid].get('placa', ''))
     return jsonify(received=True), 200
 
 
@@ -624,10 +658,13 @@ def webhook_blackpay():
         st = blackpay_status(result)
     except Exception:
         return jsonify(received=True), 200
+    ant = orders[tid].get('status')
     orders[tid]['status'] = st
     orders[tid]['webhook_event'] = event_type
     orders[tid]['blackpay'] = {'paid_at': result.get('paidAt') or ''}
     save_orders(orders)
+    if ant != st:
+        _evento_status(st, orders[tid].get('placa', ''))
     return jsonify(received=True), 200
 
 
