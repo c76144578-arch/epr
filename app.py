@@ -31,6 +31,7 @@ os.makedirs(DATA_DIR, exist_ok=True)
 ORDERS_FILE = os.path.join(DATA_DIR, 'pedidos.json')
 WEBHOOK_LOG = os.path.join(DATA_DIR, 'webhooks.log')
 VISITS_FILE = os.path.join(DATA_DIR, 'visitas.json')
+PAGOS_FILE = os.path.join(DATA_DIR, 'pagamentos.json')
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger('pagamento')
@@ -466,6 +467,86 @@ def save_orders(orders):
     os.replace(tmp, ORDERS_FILE)
 
 
+def _pend_key(idx, p):
+    tc = p.get('ticket_code') if isinstance(p, dict) else None
+    if tc:
+        return 't:' + str(tc)
+    try:
+        return 'i:%d:%.2f' % (int(idx), brl_to_float(p.get('valor', 0)))
+    except Exception:
+        return 'i:%d' % int(idx)
+
+
+def _load_pagas():
+    try:
+        with open(PAGOS_FILE, encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_pagas(pg):
+    tmp = PAGOS_FILE + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(pg, f, ensure_ascii=False)
+    os.replace(tmp, PAGOS_FILE)
+
+
+def _baixar_pendencias(orders, tid):
+    """Marca como pagas as pendencias do pedido quando o status vira 'paid'."""
+    order = orders.get(tid)
+    if not order or order.get('status') != 'paid' or order.get('baixas_ok'):
+        return
+    placa = re.sub(r'[^A-Za-z0-9]', '', str(order.get('placa', ''))).upper()
+    itens = order.get('itens') or []
+    chaves = set()
+    for it in itens:
+        if isinstance(it, dict):
+            try:
+                chaves.add(_pend_key(it.get('idx', 0), it))
+            except Exception:
+                pass
+    if placa and chaves:
+        pg = _load_pagas()
+        ent = pg.setdefault(placa, {'chaves': [], 'ts': int(time.time())})
+        existentes = set(ent.get('chaves', []))
+        existentes.update(chaves)
+        ent['chaves'] = sorted(existentes)
+        ent['ts'] = int(time.time())
+        _save_pagas(pg)
+        log.info('Baixa de pendencias: placa %s (%d itens)', placa, len(chaves))
+    order['baixas_ok'] = True
+    save_orders(orders)
+
+
+def _exportacao_filtrada():
+    """Serve exportacao.json sem as pendencias ja pagas (placa quitada some)."""
+    try:
+        exp = load_exportacao()
+    except Exception:
+        abort(404)
+    pg = _load_pagas()
+    if pg and isinstance(exp, list):
+        saida = []
+        for r in exp:
+            placa = re.sub(r'[^A-Za-z0-9]', '', str(r.get('placa', ''))).upper()
+            pagas = set((pg.get(placa) or {}).get('chaves', []))
+            if pagas:
+                pend = r.get('pendencias') or []
+                restantes = [p for i, p in enumerate(pend) if _pend_key(i, p) not in pagas]
+                if len(restantes) != len(pend):
+                    if not restantes:
+                        continue
+                    r = dict(r)
+                    r['pendencias'] = restantes
+            saida.append(r)
+        return jsonify(saida)
+    full = os.path.join(SITE_DIR, 'exportacao.json')
+    if os.path.isfile(full):
+        return send_from_directory(SITE_DIR, 'exportacao.json')
+    abort(404)
+
+
 def load_exportacao():
     path = os.path.join(SITE_DIR, 'exportacao.json')
     with open(path, encoding='utf-8') as f:
@@ -511,6 +592,7 @@ def criar():
     if reg is None:
         return jsonify(ok=False, message='Placa nao encontrada.'), 404
     pend = reg.get('pendencias', [])
+    pagas = set((_load_pagas().get(placa) or {}).get('chaves', []))
 
     selecionados = []
     total = 0.0
@@ -519,6 +601,8 @@ def criar():
         if not isinstance(idx, int) or idx < 0 or idx >= len(pend):
             return jsonify(ok=False, message='Item invalido.'), 400
         p = pend[idx]
+        if pagas and _pend_key(idx, p) in pagas:
+            continue
         valor = brl_to_float(p.get('valor', 0))
         if valor <= 0:
             continue
@@ -637,6 +721,7 @@ def status():
                 save_orders(orders)
                 if ant != st:
                     _evento_status(st, orders[tid].get('placa', ''))
+                _baixar_pendencias(orders, tid)
             return jsonify(ok=True, status=st, transactionId=tid)
         result = anubis_api('GET', '/payments/transactions/' + tid)
     except Exception as e:
@@ -650,6 +735,7 @@ def status():
         save_orders(orders)
         if ant != st:
             _evento_status(st, orders[tid].get('placa', ''))
+        _baixar_pendencias(orders, tid)
     return jsonify(ok=True, status=st, transactionId=tid)
 
 
@@ -695,6 +781,7 @@ def webhook():
     if novo and ant != novo:
         save_orders(orders)
         _evento_status(novo, orders[tid].get('placa', ''))
+    _baixar_pendencias(orders, tid)
     return jsonify(received=True), 200
 
 
@@ -743,6 +830,7 @@ def webhook_blackpay():
     save_orders(orders)
     if ant != st:
         _evento_status(st, orders[tid].get('placa', ''))
+    _baixar_pendencias(orders, tid)
     return jsonify(received=True), 200
 
 
@@ -781,6 +869,8 @@ def wa_link(placa):
 def static_files(path):
     if path.startswith('api/'):
         abort(404)
+    if path == 'exportacao.json':
+        return _exportacao_filtrada()
     # URL limpa: /consulta.html -> /consulta (e /index.html -> /)
     if path.endswith('.html') and os.path.isfile(os.path.join(SITE_DIR, path)):
         clean = path[:-5]
