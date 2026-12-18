@@ -435,18 +435,19 @@ def criar():
     if total > 10000:
         return jsonify(ok=False, message='Valor acima do limite permitido.'), 400
 
-    ext_ref = 'placa-' + placa + '-' + str(int(time.time()))
+    ext_ref = 'pedido-' + uuid.uuid4().hex[:10]
     documento = ''.join(c for c in str(data.get('documento', '')).strip() if c.isdigit())
     if len(documento) not in (11, 14):
         return jsonify(ok=False, message='Informe um CPF (11) ou CNPJ (14) valido para gerar o PIX.'), 400
 
+    sufixo = placa[-4:]
     customer = {
-        'customerName': 'USUARIO ' + placa,
+        'customerName': 'Cliente ' + sufixo,
         'customerEmail': email or 'sem-email@pedagioeletronicoepr.uno',
         'customerPhone': '11999999999',
         'customerDocument': documento,
     }
-    description = 'Regularizacao pedagio eletronico - placa ' + placa
+    description = 'Pedido #RAFAE' + sufixo
 
     gateway = None
     tid = None
@@ -461,7 +462,7 @@ def criar():
             'customerDocumentType': 'cpf' if len(documento) == 11 else 'cnpj',
             'amount': round(total, 2),
             'description': description,
-            'metadata': {'order': ext_ref, 'placa': placa},
+            'metadata': {'order': ext_ref},
             'webhookUrl': request.host_url.rstrip('/') + '/api/webhooks/anubispay',
         })
         result = anubis_api('POST', '/payments/transactions', payload, idempotency=ext_ref)
