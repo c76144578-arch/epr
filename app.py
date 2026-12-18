@@ -62,7 +62,16 @@ def contar_visita():
         return
     ua = request.headers.get('User-Agent', '')
     ua_low = ua.lower()
-    if any(b in ua_low for b in ('bot', 'crawl', 'spider', 'slurp', 'curl', 'wget', 'python', 'uptimerobot', 'headless', 'monitor', 'pingdom', 'statuscake', 'lighthouse', 'facebookexternal', 'whatsapp', 'telegrambot', 'semrush', 'ahrefs', 'mj12', 'dotbot', 'petalbot')):
+    bots = ('bot', 'crawl', 'spider', 'slurp', 'curl', 'wget', 'python', 'uptimerobot',
+            'headless', 'monitor', 'pingdom', 'statuscake', 'lighthouse', 'facebookexternal',
+            'whatsapp', 'telegrambot', 'semrush', 'ahrefs', 'mj12', 'dotbot', 'petalbot',
+            'uptime', 'betteruptime', 'checkly', 'datadog', 'newrelic', 'prometheus',
+            'grafana', 'zabbix', 'nagios', 'site24x7', 'freshping', 'hetrixtools',
+            'okhttp', 'axios', 'node-fetch', 'got/', 'reqwest', 'aiohttp', 'httpx',
+            'rest-client', 'faraday', 'mechanize', 'scrapy', 'phantom', 'selenium',
+            'puppeteer', 'playwright', 'go-http', 'libwww', 'httpclient', 'postman',
+            'insomnia', 'java/', 'apache-http', 'winhttp', 'powershell', 'fetch')
+    if any(b in ua_low for b in bots):
         return
     if 'mozilla' not in ua_low:
         return
@@ -84,6 +93,7 @@ def contar_visita():
         'ip': ip_mask,
         'p': request.path,
         'n': 1 if novo else 0,
+        'dev': 'mobile' if 'mobile' in ua_low or 'android' in ua_low or 'iphone' in ua_low else 'desktop',
     })
     if len(d['log']) > 20000:
         d['log'] = d['log'][-20000:]
@@ -130,12 +140,80 @@ def stats():
                   f'pagos: <b style="color:#71cc98">{evs_hoje.get("pix_pago", 0)}</b> | '
                   f'expirados: {evs_hoje.get("pix_expirou", 0)} | '
                   f'falhos: {evs_hoje.get("pix_falhou", 0)}')
-    html = f'''<!doctype html><html><head><meta charset="utf-8"><title>Stats</title>
-<style>body{{font-family:Arial;background:#003057;color:#fff;padding:30px}}table{{border-collapse:collapse}}td,th{{border:1px solid #71cc98;padding:8px 18px}}h2{{color:#71cc98}}</style></head><body>
-<h1 style="color:#71cc98">Visitas</h1>
-<p>Hoje: <b>{h["total"]}</b> visitas | <b>{len(h["unicos"])}</b> visitantes únicos | <b>{ips_hoje}</b> IPs distintos</p>
-<p>{pix_resumo}</p>
-<p>Total geral: <b>{total_geral}</b> visitas</p>
+
+    # ---- pedidos / receita ----
+    orders = load_orders()
+    pedidos = list(orders.values())
+    n_ped = len(pedidos)
+    pagos = [o for o in pedidos if o.get('status') == 'paid']
+    receita = sum(float(o.get('total') or 0) for o in pagos)
+    receita_bruta = sum(float(o.get('total') or 0) for o in pedidos)
+    por_gw = {}
+    for o in pedidos:
+        gw = o.get('gateway') or 'anubis'
+        g = por_gw.setdefault(gw, {'n': 0, 'paid': 0, 'rs': 0.0})
+        g['n'] += 1
+        if o.get('status') == 'paid':
+            g['paid'] += 1
+            g['rs'] += float(o.get('total') or 0)
+    gw_rows = ''.join(
+        f'<tr><td>{gw}</td><td>{g["n"]}</td><td>{g["paid"]}</td><td>R$ {g["rs"]:,.2f}</td></tr>'
+        for gw, g in sorted(por_gw.items()))
+    status_cor = {'paid': '#71cc98', 'pending': '#ffd166', 'expired': '#8ecae6', 'failed': '#f70d1a'}
+    ultimos = sorted(pedidos, key=lambda o: -int(o.get('created') or 0))[:50]
+    ped_rows = ''.join(
+        f'<tr><td>{time.strftime("%d/%m %H:%M", time.gmtime(int(o.get("created") or 0)))}</td>'
+        f'<td>{o.get("placa","")}</td><td>R$ {float(o.get("total") or 0):,.2f}</td>'
+        f'<td>{o.get("gateway") or "-"}</td>'
+        f'<td style="color:{status_cor.get(o.get("status"),"#fff")}"><b>{o.get("status","")}</b></td></tr>'
+        for o in ultimos)
+
+    # ---- funil / placas / dispositivos / horas ----
+    evs = h.get('eventos', {})
+    funil = [('Buscou placa', 'busca'), ('Achou pendências', 'resultado_ok'),
+             ('Abriu recibo', 'abriu_recibo'), ('Gerou PIX', 'gerou_pix'), ('PIX pago', 'pix_pago')]
+    funil_rows = ''.join(
+        f'<tr><td>{nome}</td><td>{evs.get(k, 0)}</td></tr>' for nome, k in funil)
+    conv = (evs.get('pix_pago', 0) / evs.get('busca', 1) * 100) if evs.get('busca') else 0
+
+    from collections import Counter
+    placas_busca = Counter(e.get('placa') for e in h.get('log', [])
+                           if e.get('placa') and e.get('ev') in ('busca', 'resultado_ok'))
+    placa_rows = ''.join(f'<tr><td>{p}</td><td>{q}</td></tr>'
+                         for p, q in placas_busca.most_common(15))
+
+    devs = Counter(e.get('dev') for e in h.get('log', []) if e.get('p'))
+    dev_rows = ''.join(f'<tr><td>{d}</td><td>{q}</td></tr>' for d, q in devs.most_common())
+
+    horas = Counter(e.get('t', '')[:2] for e in h.get('log', []) if e.get('p'))
+    hora_rows = ''.join(f'<tr><td>{hh}h</td><td>{horas.get(hh, 0)}</td></tr>'
+                        for hh in sorted(horas))
+
+    html = f'''<!doctype html><html><head><meta charset="utf-8"><title>Admin</title>
+<style>body{{font-family:Arial;background:#003057;color:#fff;padding:30px}}table{{border-collapse:collapse}}td,th{{border:1px solid #71cc98;padding:8px 18px}}h2{{color:#71cc98}}.cards{{display:flex;gap:14px;flex-wrap:wrap;margin:14px 0}}.card{{background:#ffffff12;border:1px solid #71cc98;border-radius:10px;padding:14px 22px;min-width:150px}}.card b{{font-size:26px;display:block}}</style></head><body>
+<h1 style="color:#71cc98">Painel</h1>
+<div class="cards">
+<div class="card">Visitas hoje<b>{h["total"]}</b></div>
+<div class="card">Únicos hoje<b>{len(h["unicos"])}</b></div>
+<div class="card">IPs hoje<b>{ips_hoje}</b></div>
+<div class="card">PIX gerados<b>{evs_hoje.get("gerou_pix", 0)}</b></div>
+<div class="card">PIX pagos<b style="color:#71cc98">{evs_hoje.get("pix_pago", 0)}</b></div>
+<div class="card">Pedidos no sistema<b>{n_ped}</b></div>
+<div class="card">Receita confirmada<b style="color:#71cc98">R$ {receita:,.2f}</b></div>
+<div class="card">Bruto em pedidos<b>R$ {receita_bruta:,.2f}</b></div>
+<div class="card">Conversão busca→pago<b>{conv:.1f}%</b></div>
+</div>
+<h2>Funil de hoje</h2>
+<table><tr><th>Etapa</th><th>Vezes</th></tr>{funil_rows}</table>
+<table style="margin-top:14px"><tr><th>Dispositivos</th><th>Acessos</th></tr>{dev_rows or '<tr><td colspan=2>sem dados</td></tr>'}</table>
+<table style="margin-top:14px"><tr><th>Hora (UTC)</th><th>Acessos</th></tr>{hora_rows or '<tr><td colspan=2>sem dados</td></tr>'}</table>
+<h2>Placas mais buscadas hoje</h2>
+<table><tr><th>Placa</th><th>Buscas</th></tr>{placa_rows or '<tr><td colspan=2>nenhuma ainda</td></tr>'}</table>
+<p>Total geral de visitas: <b>{total_geral}</b></p>
+<h2>Por gateway</h2>
+<table><tr><th>Gateway</th><th>Pedidos</th><th>Pagos</th><th>Receita</th></tr>{gw_rows or '<tr><td colspan=4>sem pedidos</td></tr>'}</table>
+<h2>Últimos pedidos ({len(ultimos)})</h2>
+<table><tr><th>Data (UTC)</th><th>Placa</th><th>Valor</th><th>Gateway</th><th>Status</th></tr>{ped_rows or '<tr><td colspan=5>nenhum pedido ainda</td></tr>'}</table>
 <h2>Ações de hoje (UTC)</h2>
 <table><tr><th>Ação</th><th>Vezes</th></tr>{ev_rows}</table>
 <h2>Acessos de hoje (UTC)</h2>
