@@ -10,7 +10,7 @@ Variaveis de ambiente:
   ANUBIS_API_KEY, BLACKPAY_API_KEY, BLACKPAY_WEBHOOK_SECRET,
   SITE_DIR (pasta do site estatico), PORT
 """
-import os, json, time, uuid, hmac, hashlib, logging, io, base64, re
+import os, json, time, uuid, hmac, hashlib, logging, io, base64, re, urllib.parse
 from functools import wraps
 
 import requests
@@ -629,6 +629,34 @@ def webhook_blackpay():
     orders[tid]['blackpay'] = {'paid_at': result.get('paidAt') or ''}
     save_orders(orders)
     return jsonify(received=True), 200
+
+
+# ---------- links curtos de WhatsApp ----------
+
+WA_FILE = os.path.join(SITE_DIR, 'wa_mensagens.json')
+
+
+def _load_wa():
+    try:
+        with open(WA_FILE, encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+@app.get('/w/<placa>')
+def wa_link(placa):
+    placa = re.sub(r'[^A-Za-z0-9]', '', placa).upper()
+    entry = _load_wa().get(placa)
+    if not entry:
+        abort(404)
+    tel = ''.join(c for c in str(entry.get('tel', '')) if c.isdigit())
+    msg = str(entry.get('msg', '')).strip()
+    if not tel or not msg:
+        abort(404)
+    if not (tel.startswith('55') and len(tel) >= 12):
+        tel = '55' + tel
+    return redirect('https://wa.me/' + tel + '?text=' + urllib.parse.quote(msg), code=302)
 
 
 # ---------- site estatico ----------
