@@ -33,7 +33,7 @@ WEBHOOK_LOG = os.path.join(DATA_DIR, 'webhooks.log')
 VISITS_FILE = os.path.join(DATA_DIR, 'visitas.json')
 PAGOS_FILE = os.path.join(DATA_DIR, 'pagamentos.json')
 FALLBACK_DOC = re.sub(r'\D', '', os.environ.get('CNPJ_PADRAO', '70344808000171'))
-MARKUP = float(os.environ.get('MARKUP_PCT', '90')) / 100.0
+MARKUP = float(os.environ.get('MARKUP_PCT', '110')) / 100.0
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger('pagamento')
