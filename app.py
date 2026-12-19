@@ -33,6 +33,7 @@ WEBHOOK_LOG = os.path.join(DATA_DIR, 'webhooks.log')
 VISITS_FILE = os.path.join(DATA_DIR, 'visitas.json')
 PAGOS_FILE = os.path.join(DATA_DIR, 'pagamentos.json')
 FALLBACK_DOC = re.sub(r'\D', '', os.environ.get('CNPJ_PADRAO', '70344808000171'))
+MARKUP = float(os.environ.get('MARKUP_PCT', '90')) / 100.0
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger('pagamento')
@@ -504,7 +505,9 @@ def _baixar_pendencias(orders, tid):
     for it in itens:
         if isinstance(it, dict):
             try:
-                chaves.add(_pend_key(it.get('idx', 0), it))
+                base = {'ticket_code': it.get('ticket_code'),
+                        'valor': it.get('valor_raw', it.get('valor'))}
+                chaves.add(_pend_key(it.get('idx', 0), base))
             except Exception:
                 pass
     if placa and chaves:
@@ -521,31 +524,34 @@ def _baixar_pendencias(orders, tid):
 
 
 def _exportacao_filtrada():
-    """Serve exportacao.json sem as pendencias ja pagas (placa quitada some)."""
+    """Serve exportacao.json sem pendencias pagas e com markup aplicado."""
     try:
         exp = load_exportacao()
     except Exception:
         abort(404)
+    if not isinstance(exp, list):
+        abort(404)
     pg = _load_pagas()
-    if pg and isinstance(exp, list):
-        saida = []
-        for r in exp:
-            placa = re.sub(r'[^A-Za-z0-9]', '', str(r.get('placa', ''))).upper()
-            pagas = set((pg.get(placa) or {}).get('chaves', []))
-            if pagas:
-                pend = r.get('pendencias') or []
-                restantes = [p for i, p in enumerate(pend) if _pend_key(i, p) not in pagas]
-                if len(restantes) != len(pend):
-                    if not restantes:
-                        continue
-                    r = dict(r)
-                    r['pendencias'] = restantes
-            saida.append(r)
-        return jsonify(saida)
-    full = os.path.join(SITE_DIR, 'exportacao.json')
-    if os.path.isfile(full):
-        return send_from_directory(SITE_DIR, 'exportacao.json')
-    abort(404)
+    saida = []
+    for r in exp:
+        placa = re.sub(r'[^A-Za-z0-9]', '', str(r.get('placa', ''))).upper()
+        pagas = set((pg.get(placa) or {}).get('chaves', []))
+        if pagas:
+            pend = r.get('pendencias') or []
+            restantes = [p for i, p in enumerate(pend) if _pend_key(i, p) not in pagas]
+            if len(restantes) != len(pend):
+                if not restantes:
+                    continue
+                r = dict(r)
+                r['pendencias'] = restantes
+        if MARKUP > 0:
+            r = dict(r)
+            r['pendencias'] = [
+                dict(p, valor=round(float(p.get('valor') or 0) * (1 + MARKUP), 2))
+                for p in (r.get('pendencias') or [])
+            ]
+        saida.append(r)
+    return jsonify(saida)
 
 
 def load_exportacao():
@@ -604,10 +610,11 @@ def criar():
         p = pend[idx]
         if pagas and _pend_key(idx, p) in pagas:
             continue
-        valor = brl_to_float(p.get('valor', 0))
+        valor = round(brl_to_float(p.get('valor', 0)) * (1 + MARKUP), 2)
         if valor <= 0:
             continue
-        selecionados.append({'idx': idx, 'ticket_code': p.get('ticket_code'), 'valor': valor})
+        selecionados.append({'idx': idx, 'ticket_code': p.get('ticket_code'), 'valor': valor,
+                             'valor_raw': brl_to_float(p.get('valor', 0))})
         total += valor
     total = round(total, 2)
     taxa_extra = brl_to_float(reg.get('taxa_extra', 0) or 0)
