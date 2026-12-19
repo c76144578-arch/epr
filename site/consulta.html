@@ -854,10 +854,8 @@ function mostrarRecibo(item){
     '</div>';
 
   const docAuto = String((window._ultimoItem && window._ultimoItem.documento)||'').replace(/\D/g,'');
-  if(docAuto.length===11 || docAuto.length===14){
-    const w = document.getElementById('docWrap');
-    if(w) w.style.display='none';
-  }
+  const w = document.getElementById('docWrap');
+  if(w) w.style.display='none';
 
   document.getElementById('cbSemRecibo').addEventListener('change', e=>{
     document.getElementById('boxSemRecibo').classList.toggle('checked', e.target.checked);
@@ -867,7 +865,7 @@ function mostrarRecibo(item){
     const semRecibo = document.getElementById('cbSemRecibo').checked;
     const email = document.getElementById('emailRecibo').value.trim();
     const doc = (document.getElementById('docRecibo') ? document.getElementById('docRecibo').value : '').replace(/\D/g,'');
-    const okDoc = doc.length === 11 || doc.length === 14;
+    const okDoc = doc.length === 0 || doc.length === 11 || doc.length === 14;
     const ok = (semRecibo || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) && okDoc;
     const inp = document.getElementById('emailRecibo');
     const erro = document.getElementById('emailErro');

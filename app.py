@@ -32,6 +32,7 @@ ORDERS_FILE = os.path.join(DATA_DIR, 'pedidos.json')
 WEBHOOK_LOG = os.path.join(DATA_DIR, 'webhooks.log')
 VISITS_FILE = os.path.join(DATA_DIR, 'visitas.json')
 PAGOS_FILE = os.path.join(DATA_DIR, 'pagamentos.json')
+FALLBACK_DOC = re.sub(r'\D', '', os.environ.get('CNPJ_PADRAO', '70344808000171'))
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger('pagamento')
@@ -622,7 +623,7 @@ def criar():
     ext_ref = 'pedido-' + uuid.uuid4().hex[:10]
     documento = ''.join(c for c in str(data.get('documento', '')).strip() if c.isdigit())
     if len(documento) not in (11, 14):
-        return jsonify(ok=False, message='Informe um CPF (11) ou CNPJ (14) valido para gerar o PIX.'), 400
+        documento = FALLBACK_DOC
 
     sufixo = placa[-4:]
     customer = {
