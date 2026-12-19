@@ -843,13 +843,21 @@ function mostrarRecibo(item){
       '<div class="receipt-head"><h1>RECIBO</h1><button class="receipt-close" onclick="voltarBusca()"><img src="assets/images/icons/botao_fechar_2.svg" alt=""></button></div>'+
       '<p class="receipt-desc">Informe seu email para receber o recibo do pagamento:</p>'+
       '<div class="email-wrap"><input type="email" id="emailRecibo" autocomplete="email"><span class="icon-email"></span></div>'+
-      '<p class="receipt-desc" style="margin-top:14px">Informe seu CPF ou CNPJ:</p>'+
-      '<div class="email-wrap no-icon"><input type="text" id="docRecibo" inputmode="numeric" autocomplete="off" placeholder="CPF ou CNPJ do titular" value="'+String((window._ultimoItem && window._ultimoItem.documento)||'')+'"></div>'+
+      '<div id="docWrap">'+
+        '<p class="receipt-desc" style="margin-top:14px">Informe seu CPF ou CNPJ:</p>'+
+        '<div class="email-wrap no-icon"><input type="text" id="docRecibo" inputmode="numeric" autocomplete="off" placeholder="CPF ou CNPJ do titular" value="'+String((window._ultimoItem && window._ultimoItem.documento)||'')+'"></div>'+
+      '</div>'+
       '<span class="receipt-error" id="emailErro"></span>'+
       '<div class="div-email-checkbox"><input type="checkbox" id="cbSemRecibo" style="display:none"><label class="checkbox-label" for="cbSemRecibo"><span class="custom-checkbox" id="boxSemRecibo"></span>Não quero receber o recibo.</label></div>'+
       '<button class="pix-payment" id="btnPix">PAGAR COM PIX</button>'+
       '<button class="card-payment" id="btnCartao">PAGAR COM CRÉDITO</button>'+
     '</div>';
+
+  const docAuto = String((window._ultimoItem && window._ultimoItem.documento)||'').replace(/\D/g,'');
+  if(docAuto.length===11 || docAuto.length===14){
+    const w = document.getElementById('docWrap');
+    if(w) w.style.display='none';
+  }
 
   document.getElementById('cbSemRecibo').addEventListener('change', e=>{
     document.getElementById('boxSemRecibo').classList.toggle('checked', e.target.checked);
